@@ -1,0 +1,6 @@
+# Google service account keys (never commit)
+sa.json
+*.service-account.json
+
+# Python cache
+__pycache__/

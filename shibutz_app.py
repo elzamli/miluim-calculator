@@ -1,0 +1,507 @@
+"""
+shibutz_app.py – מסך שיבוץ (PWA) בנתיב /shibutz/
+
+מודול עצמאי לחלוטין מהמחשבונים. מחובר לאפליקציה רק דרך register_blueprint
+ב-create_flask_app(). ראו specs/shibutz/ לתיאור המלא.
+
+תלוי רק ב-Flask ובספריה הסטנדרטית בזמן ייבוא; gspread נטען רק בעת פנייה לגיליון,
+כך שתקלה בהגדרות Google לא מפילה את המחשבונים.
+"""
+
+import hmac
+import json
+import os
+import re
+import threading
+import time
+import unicodedata
+from collections import defaultdict, deque
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from flask import Blueprint, jsonify, request, send_from_directory
+
+# ─────────────────────────────────────────────
+# הגדרות
+# ─────────────────────────────────────────────
+
+STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shibutz")
+FIELDS_PATH = os.path.join(STATIC_DIR, "fields.json")
+TZ = ZoneInfo("Asia/Jerusalem")
+
+MAX_BODY_BYTES = 24 * 1024  # 5,000 תווים × עד 4 בייט (אימוג'י) + מעטפת JSON
+USERS_CACHE_SECONDS = 60
+USERS_STALE_MAX_SECONDS = 600
+
+# (מספר, חלון בשניות)
+LIMIT_BAD_CODE_PER_IP = (5, 15 * 60)
+LIMIT_SUBMIT_PER_CODE_MIN = (10, 60)
+LIMIT_SUBMIT_PER_CODE_DAY = (300, 24 * 60 * 60)
+LIMIT_SUBMIT_PER_IP_MIN = (20, 60)
+
+STATUS_FULL = "תקין"
+STATUS_PARTIAL = "חלקי"
+NOTES_KEY = "notes"
+
+# קבצים סטטיים מותרים: שם → (Content-Type, Cache-Control)
+_NO_CACHE = "no-cache"
+_LONG_CACHE = "public, max-age=604800"
+STATIC_WHITELIST = {
+    "manifest.webmanifest": ("application/manifest+json", _NO_CACHE),
+    "sw.js": ("application/javascript", _NO_CACHE),
+    "icon-192.png": ("image/png", _LONG_CACHE),
+    "icon-512.png": ("image/png", _LONG_CACHE),
+    "icon-maskable-512.png": ("image/png", _LONG_CACHE),
+}
+
+
+def _load_fields_config():
+    with open(FIELDS_PATH, encoding="utf-8") as f:
+        return json.load(f)
+
+
+FIELDS_CONFIG = _load_fields_config()
+FIELDS = FIELDS_CONFIG["fields"]
+MAX_MESSAGE_LENGTH = int(FIELDS_CONFIG.get("maxMessageLength", 5000))
+
+
+# ─────────────────────────────────────────────
+# פירוק ההודעה (פונקציות טהורות, ללא גישה לרשת)
+# ─────────────────────────────────────────────
+
+_INVISIBLE = re.compile("[‎‏‪-‮⁦-⁩﻿]")
+_LINE_PATTERNS = [
+    (f, re.compile(r"^\s*\*" + re.escape(f["label"]) + r":\*\s*(.*?)\s*$"))
+    for f in FIELDS
+]
+
+
+def normalize_text(text):
+    """נרמול 'בלתי נראה' בלבד: כיווניות, רווח קשיח, ירידות שורה, NFC."""
+    text = unicodedata.normalize("NFC", text)
+    text = _INVISIBLE.sub("", text)
+    text = text.replace(" ", " ").replace("\r\n", "\n").replace("\r", "\n")
+    return text
+
+
+def _strip_controls(value, multiline=False):
+    keep = {"\n"} if multiline else set()
+    return "".join(
+        ch for ch in value
+        if ch in keep or unicodedata.category(ch) != "Cc"
+    )
+
+
+def israeli_id_valid(digits9):
+    total = 0
+    for i, ch in enumerate(digits9):
+        n = int(ch) * (1 if i % 2 == 0 else 2)
+        total += n - 9 if n > 9 else n
+    return total % 10 == 0
+
+
+def _validate(field, raw):
+    """מחזיר ערך מנורמל אם תקין, אחרת None."""
+    multiline = bool(field.get("multiline"))
+    value = _strip_controls(raw, multiline).strip()
+    ftype = field.get("type", "text")
+
+    if ftype == "israeli_id":
+        digits = re.sub(r"[\s\-]", "", value)
+        if not re.fullmatch(r"\d{1,9}", digits):
+            return None
+        digits = digits.zfill(9)
+        return digits if israeli_id_valid(digits) else None
+
+    if ftype == "il_mobile":
+        phone = re.sub(r"[\s\-().]", "", value)
+        if phone.startswith("+972"):
+            phone = "0" + phone[4:]
+        elif phone.startswith("972") and len(phone) == 12:
+            phone = "0" + phone[3:]
+        return phone if re.fullmatch(r"05\d{8}", phone) else None
+
+    # text
+    if not multiline:
+        value = re.sub(r"\s+", " ", value)
+    if len(value) < int(field.get("minLength", 0)):
+        return None
+    if "maxLength" in field and len(value) > int(field["maxLength"]):
+        return None
+    return value
+
+
+def parse_message(message):
+    """
+    מפרק הודעה לפי specs/shibutz/08-parsing.md.
+    מחזיר dict: status ('תקין'/'חלקי'), values (key → ערך תקין בלבד),
+    notes_cell (מה שנכתב לעמודת ההערות).
+    """
+    text = normalize_text(message)
+
+    raw = {}            # key → רשימת שורות
+    counts = defaultdict(int)
+    unrecognized = False
+    multiline_key = None
+
+    for line in text.split("\n"):
+        matched = None
+        for field, pattern in _LINE_PATTERNS:
+            m = pattern.match(line)
+            if m:
+                matched = (field, m.group(1))
+                break
+
+        if matched:
+            field, value = matched
+            key = field["key"]
+            counts[key] += 1
+            raw[key] = [value]
+            multiline_key = key if field.get("multiline") else None
+        elif multiline_key:
+            raw[multiline_key].append(line)
+        elif line.strip():
+            unrecognized = True
+
+    values = {}
+    complete = not unrecognized
+    for field in FIELDS:
+        key = field["key"]
+        if counts[key] > 1:
+            complete = False
+            continue
+        if key not in raw:
+            if field.get("required"):
+                complete = False
+            continue
+        joined = "\n".join(raw[key]).strip()
+        if not joined and not field.get("required"):
+            continue
+        valid = _validate(field, joined)
+        if valid is None:
+            complete = False
+        else:
+            values[key] = valid
+
+    if complete:
+        status = STATUS_FULL
+        notes_cell = values.get(NOTES_KEY, "")
+    else:
+        status = STATUS_PARTIAL
+        notes_cell = text.strip()
+
+    return {"status": status, "values": values, "notes_cell": notes_cell}
+
+
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def sheet_safe(value):
+    """מניעת הזרקת נוסחאות לגיליון."""
+    value = "" if value is None else str(value)
+    return "'" + value if value.startswith(_FORMULA_PREFIXES) else value
+
+
+def header_row():
+    return ["timestamp", "sender", "סטטוס"] + [f["column"] for f in FIELDS]
+
+
+def build_row(parsed, sender, now=None):
+    now = now or datetime.now(TZ)
+    row = [now.strftime("%Y-%m-%d %H:%M:%S"), sender, parsed["status"]]
+    for f in FIELDS:
+        if f["key"] == NOTES_KEY:
+            row.append(parsed["notes_cell"])
+        else:
+            row.append(parsed["values"].get(f["key"], ""))
+    return [sheet_safe(v) for v in row]
+
+
+# ─────────────────────────────────────────────
+# Google Sheets (נטען רק בעת הצורך)
+# ─────────────────────────────────────────────
+
+class SheetsUnavailable(Exception):
+    pass
+
+
+_sheet_lock = threading.Lock()
+_spreadsheet = None
+_header_checked = False
+
+
+def _get_spreadsheet():
+    global _spreadsheet
+    with _sheet_lock:
+        if _spreadsheet is not None:
+            return _spreadsheet
+        sa_json = os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON")
+        sheet_id = os.environ.get("SHIBUTZ_SHEET_ID")
+        if not sa_json or not sheet_id:
+            raise SheetsUnavailable("missing GOOGLE_SERVICE_ACCOUNT_JSON or SHIBUTZ_SHEET_ID")
+        try:
+            import gspread
+            client = gspread.service_account_from_dict(json.loads(sa_json))
+            _spreadsheet = client.open_by_key(sheet_id)
+        except Exception as e:  # noqa: BLE001 – כל כשל מתורגם ל-503
+            raise SheetsUnavailable(f"{type(e).__name__}: {e}") from e
+        return _spreadsheet
+
+
+def _tab(env_name, default):
+    try:
+        return _get_spreadsheet().worksheet(os.environ.get(env_name, default))
+    except SheetsUnavailable:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise SheetsUnavailable(f"{type(e).__name__}: {e}") from e
+
+
+def load_users():
+    """קורא את לשונית users ומחזיר dict קוד → שם (פעילים בלבד)."""
+    try:
+        rows = _tab("SHIBUTZ_USERS_TAB", "users").get_all_values()
+    except SheetsUnavailable:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise SheetsUnavailable(f"{type(e).__name__}: {e}") from e
+    if not rows:
+        return {}
+    header = [h.strip().lower() for h in rows[0]]
+    try:
+        i_code, i_name = header.index("code"), header.index("name")
+    except ValueError:
+        raise SheetsUnavailable("users tab must have 'code' and 'name' headers")
+    i_active = header.index("active") if "active" in header else None
+
+    users, dupes = {}, set()
+    for r in rows[1:]:
+        cell = lambda i: r[i].strip() if i is not None and i < len(r) else ""  # noqa: E731
+        code, name, active = cell(i_code), cell(i_name), cell(i_active)
+        if not code or not name:
+            continue
+        if active.lower() in ("לא", "no", "false", "0"):
+            continue
+        if code in users or code in dupes:
+            dupes.add(code)
+            users.pop(code, None)
+            continue
+        users[code] = name
+    if dupes:
+        _log(f"warning duplicate_codes count={len(dupes)}")
+    return users
+
+
+def append_data_row(row):
+    global _header_checked
+    try:
+        ws = _tab("SHIBUTZ_DATA_TAB", "data")
+        if not _header_checked:
+            if not ws.row_values(1):
+                ws.append_row(header_row(), value_input_option="RAW", table_range="A1")
+            _header_checked = True
+        ws.append_row(row, value_input_option="RAW", table_range="A1")
+    except SheetsUnavailable:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise SheetsUnavailable(f"{type(e).__name__}: {e}") from e
+
+
+# ─────────────────────────────────────────────
+# משתמשים (cache) והגבלת קצב – בזיכרון התהליך
+# ─────────────────────────────────────────────
+
+_users_lock = threading.Lock()
+_users_cache = {"at": 0.0, "users": None}
+
+
+def get_users():
+    now = time.time()
+    with _users_lock:
+        cached, at = _users_cache["users"], _users_cache["at"]
+        if cached is not None and now - at < USERS_CACHE_SECONDS:
+            return cached
+    try:
+        users = load_users()
+    except SheetsUnavailable:
+        if cached is not None and now - at < USERS_STALE_MAX_SECONDS:
+            return cached
+        raise
+    with _users_lock:
+        _users_cache.update(at=now, users=users)
+    return users
+
+
+def lookup_code(code):
+    """מחזיר את שם המשתמש לקוד, או None. השוואה בזמן קבוע."""
+    if not code:
+        return None
+    code_b = code.strip().encode("utf-8")
+    found = None
+    for c, name in get_users().items():
+        if hmac.compare_digest(c.encode("utf-8"), code_b):
+            found = name
+    return found
+
+
+_rate_lock = threading.Lock()
+_hits = defaultdict(deque)
+
+
+def _prune(key, window, now):
+    dq = _hits[key]
+    while dq and dq[0] <= now - window:
+        dq.popleft()
+    return dq
+
+
+def rate_exceeded(key, limit_window, record=False):
+    """מחזיר מספר שניות להמתנה אם חורג, אחרת 0. record=True רושם ניסיון אם לא חורג."""
+    limit, window = limit_window
+    now = time.time()
+    with _rate_lock:
+        dq = _prune(key, window, now)
+        if len(dq) >= limit:
+            return int(dq[0] + window - now) + 1
+        if record:
+            dq.append(now)
+        if not dq:
+            _hits.pop(key, None)
+    return 0
+
+
+def record_hit(key):
+    with _rate_lock:
+        _hits[key].append(time.time())
+
+
+def reset_state():
+    """לבדיקות בלבד."""
+    global _spreadsheet, _header_checked
+    with _rate_lock:
+        _hits.clear()
+    with _users_lock:
+        _users_cache.update(at=0.0, users=None)
+    _spreadsheet, _header_checked = None, False
+
+
+# ─────────────────────────────────────────────
+# Blueprint
+# ─────────────────────────────────────────────
+
+shibutz_bp = Blueprint("shibutz", __name__, url_prefix="/shibutz")
+
+
+def _log(msg):
+    print(f"[SHIBUTZ] {datetime.now(TZ).isoformat(timespec='seconds')} {msg}", flush=True)
+
+
+def _client_ip():
+    fwd = request.headers.get("X-Forwarded-For", "")
+    return fwd.split(",")[0].strip() if fwd else (request.remote_addr or "unknown")
+
+
+def _err(status, error, **extra):
+    return jsonify({"ok": False, "error": error, **extra}), status
+
+
+@shibutz_bp.after_request
+def _headers(response):
+    if request.path.startswith("/shibutz/api/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@shibutz_bp.route("/")
+def index():
+    resp = send_from_directory(STATIC_DIR, "index.html")
+    resp.headers["Cache-Control"] = _NO_CACHE
+    return resp
+
+
+@shibutz_bp.route("/<path:filename>")
+def static_file(filename):
+    if filename not in STATIC_WHITELIST:
+        return "Not found", 404
+    mimetype, cache = STATIC_WHITELIST[filename]
+    resp = send_from_directory(STATIC_DIR, filename, mimetype=mimetype)
+    resp.headers["Cache-Control"] = cache
+    return resp
+
+
+def _authenticate(ip):
+    """מחזיר (name, None) או (None, response)."""
+    wait = rate_exceeded(f"bad:{ip}", LIMIT_BAD_CODE_PER_IP)
+    if wait:
+        return None, _err(429, "too_many_attempts", retry_after=wait)
+    try:
+        name = lookup_code(request.headers.get("X-Access-Code", ""))
+    except SheetsUnavailable as e:
+        _log(f"unavailable reason={e}")
+        return None, _err(503, "unavailable")
+    if not name:
+        record_hit(f"bad:{ip}")
+        _log(f"auth rejected reason=invalid_code ip={ip}")
+        return None, _err(401, "invalid_code")
+    return name, None
+
+
+@shibutz_bp.route("/api/verify", methods=["POST"])
+def api_verify():
+    ip = _client_ip()
+    name, error = _authenticate(ip)
+    if error:
+        return error
+    _log(f"verify ok sender={name} ip={ip}")
+    return jsonify({"ok": True, "name": name})
+
+
+@shibutz_bp.route("/api/submit", methods=["POST"])
+def api_submit():
+    ip = _client_ip()
+    if (request.content_length or 0) > MAX_BODY_BYTES:
+        return _err(413, "too_large")
+
+    name, error = _authenticate(ip)
+    if error:
+        return error
+
+    for key, limit in (
+        (f"ip:{ip}", LIMIT_SUBMIT_PER_IP_MIN),
+        (f"code-min:{name}", LIMIT_SUBMIT_PER_CODE_MIN),
+        (f"code-day:{name}", LIMIT_SUBMIT_PER_CODE_DAY),
+    ):
+        wait = rate_exceeded(key, limit, record=True)
+        if wait:
+            _log(f"submit rejected reason=rate_limited sender={name} ip={ip}")
+            return _err(429, "rate_limited", retry_after=wait)
+
+    body = request.stream.read(MAX_BODY_BYTES + 1)
+    if len(body) > MAX_BODY_BYTES:
+        return _err(413, "too_large")
+    try:
+        data = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return _err(400, "bad_request")
+    if not isinstance(data, dict):
+        return _err(400, "bad_request")
+
+    if data.get("website"):
+        _log(f"submit honeypot sender={name} ip={ip}")
+        return jsonify({"ok": True})
+
+    message = data.get("message")
+    if not isinstance(message, str) or not message.strip():
+        return _err(400, "empty_message")
+    if len(message) > MAX_MESSAGE_LENGTH:
+        return _err(400, "message_too_long")
+
+    parsed = parse_message(message)
+    try:
+        append_data_row(build_row(parsed, name))
+    except SheetsUnavailable as e:
+        _log(f"submit failed reason=unavailable detail={e} sender={name}")
+        return _err(503, "unavailable")
+
+    _log(f"submit ok status={'full' if parsed['status'] == STATUS_FULL else 'partial'} sender={name} ip={ip}")
+    return jsonify({"ok": True})

@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>שיבוץ</title>
+<link rel="manifest" href="/shibutz/manifest.webmanifest">
+<meta name="theme-color" content="#1f4e79">
+<link rel="icon" href="/shibutz/icon-192.png" type="image/png">
+<link rel="apple-touch-icon" href="/shibutz/icon-192.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="שיבוץ">
+<style>
+  :root {
+    --brand: #1f4e79;
+    --brand-dark: #163a5a;
+    --bg: #f3f5f8;
+    --card: #ffffff;
+    --text: #1d2430;
+    --muted: #5d6878;
+    --border: #d5dbe3;
+    --ok: #1e7b46;
+    --ok-bg: #e5f4eb;
+    --err: #b3261e;
+    --err-bg: #fbe9e7;
+    --info-bg: #e8f0f8;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    font-family: system-ui, -apple-system, "Segoe UI", Arial, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    font-size: 17px;
+    line-height: 1.5;
+    -webkit-text-size-adjust: 100%;
+  }
+  header {
+    background: var(--brand);
+    color: #fff;
+    padding: calc(14px + env(safe-area-inset-top)) 18px 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  header h1 { margin: 0; font-size: 1.25rem; font-weight: 700; }
+  #who { font-size: .9rem; opacity: .95; display: flex; align-items: center; gap: 8px; }
+  #who[hidden] { display: none; }
+  .link-btn {
+    background: transparent; border: 1px solid rgba(255,255,255,.6); color: #fff;
+    border-radius: 8px; padding: 4px 10px; font-size: .85rem; cursor: pointer;
+  }
+  main { max-width: 560px; margin: 0 auto; padding: 18px 16px calc(24px + env(safe-area-inset-bottom)); }
+  .card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 14px;
+    padding: 18px; box-shadow: 0 1px 3px rgba(0,0,0,.04);
+  }
+  label { display: block; font-weight: 600; margin-bottom: 8px; }
+  input[type=password], input[type=text], textarea {
+    width: 100%; font: inherit; color: inherit; background: #fff;
+    border: 1px solid var(--border); border-radius: 10px; padding: 12px;
+  }
+  input:focus, textarea:focus { outline: 3px solid rgba(31,78,121,.25); border-color: var(--brand); }
+  textarea { min-height: 240px; resize: vertical; direction: rtl; }
+  .row { display: flex; gap: 8px; align-items: stretch; }
+  .row input { flex: 1; }
+  .btn {
+    font: inherit; font-weight: 700; border: 0; border-radius: 10px; padding: 13px 18px;
+    cursor: pointer; background: var(--brand); color: #fff; width: 100%;
+  }
+  .btn:hover:not(:disabled) { background: var(--brand-dark); }
+  .btn:disabled { opacity: .45; cursor: not-allowed; }
+  .btn.secondary { background: #e9edf2; color: var(--text); width: auto; font-weight: 600; }
+  .btn.secondary:hover:not(:disabled) { background: #dde3ea; }
+  .actions { display: flex; gap: 8px; margin: 10px 0 14px; }
+  .msg { margin-top: 14px; padding: 12px 14px; border-radius: 10px; font-weight: 600; }
+  .msg[hidden] { display: none; }
+  .msg.ok { background: var(--ok-bg); color: var(--ok); }
+  .msg.err { background: var(--err-bg); color: var(--err); }
+  .msg.info { background: var(--info-bg); color: var(--brand); }
+  .hint { color: var(--muted); font-size: .9rem; margin: 6px 0 0; }
+  .counter { color: var(--muted); font-size: .8rem; text-align: left; margin-top: 4px; }
+  .hp { position: absolute; left: -10000px; width: 1px; height: 1px; overflow: hidden; }
+  #install-ios { margin-top: 14px; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <h1>שיבוץ</h1>
+  <div id="who" hidden>
+    <span>מחובר כ-<b id="who-name"></b></span>
+    <button type="button" class="link-btn" id="logout">החלפת משתמש</button>
+  </div>
+</header>
+
+<main>
+  <!-- מסך 1: כניסה -->
+  <section id="screen-login" class="card" hidden>
+    <form id="login-form" autocomplete="off">
+      <label for="code">קוד אישי</label>
+      <div class="row">
+        <input id="code" type="password" inputmode="text" autocapitalize="off" autocorrect="off" spellcheck="false" required>
+        <button type="button" class="btn secondary" id="toggle-code" aria-label="הצגת הקוד">הצג</button>
+      </div>
+      <p class="hint">הקוד מתקבל מהמנהל. מקלידים אותו פעם אחת בלבד.</p>
+      <div style="margin-top:14px">
+        <button class="btn" id="login-btn" type="submit">כניסה</button>
+      </div>
+      <div class="msg" id="login-msg" role="status" hidden></div>
+    </form>
+    <div class="msg info" id="install-ios" hidden>
+      להתקנה באייפון: כפתור השיתוף <b>⎋</b> ← "הוספה למסך הבית".
+    </div>
+  </section>
+
+  <!-- מסך 2: שליחת הודעה -->
+  <section id="screen-send" class="card" hidden>
+    <form id="send-form" autocomplete="off">
+      <label for="message">תוכן ההודעה</label>
+      <div class="actions">
+        <button type="button" class="btn secondary" id="paste-btn" hidden>📋 הדבקה</button>
+        <button type="button" class="btn secondary" id="clear-btn">ניקוי</button>
+      </div>
+      <textarea id="message" maxlength="5000" placeholder="הדביקו כאן את ההודעה"></textarea>
+      <div class="counter"><span id="count">0</span>/5000</div>
+      <div class="hp" aria-hidden="true">
+        <label for="website">אתר</label>
+        <input id="website" name="website" type="text" tabindex="-1" autocomplete="off">
+      </div>
+      <div style="margin-top:12px">
+        <button class="btn" id="send-btn" type="submit" disabled>שליחה</button>
+      </div>
+      <div class="msg" id="send-msg" role="status" hidden></div>
+    </form>
+  </section>
+</main>
+
+<script>
+(function () {
+  'use strict';
+
+  var API = '/shibutz/api/';
+  var KEY_CODE = 'shibutz_code';
+  var KEY_NAME = 'shibutz_name';
+  var WAKE_AFTER_MS = 3000;
+  var TIMEOUT_MS = 70000;
+
+  var $ = function (id) { return document.getElementById(id); };
+  var screens = { login: $('screen-login'), send: $('screen-send') };
+
+  function store(k, v) { try { v === null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch (e) {} }
+  function load(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+
+  function show(name) {
+    screens.login.hidden = name !== 'login';
+    screens.send.hidden = name !== 'send';
+    var who = $('who');
+    if (name === 'send') {
+      $('who-name').textContent = load(KEY_NAME) || '';
+      who.hidden = false;
+      $('message').focus();
+    } else {
+      who.hidden = true;
+      $('code').focus();
+    }
+  }
+
+  function setMsg(el, kind, text) {
+    el.className = 'msg ' + kind;
+    el.textContent = text;
+    el.hidden = !text;
+  }
+
+  function logout(reasonText) {
+    store(KEY_CODE, null);
+    store(KEY_NAME, null);
+    $('code').value = '';
+    setMsg($('login-msg'), 'err', reasonText || '');
+    if (!reasonText) $('login-msg').hidden = true;
+    show('login');
+  }
+
+  /** קריאה לשרת עם הודעת "השרת מתעורר" ו-timeout. מחזיר {status, data} או זורק 'offline'/'timeout'. */
+  function call(path, code, body, msgEl) {
+    var ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    var wakeTimer = setTimeout(function () {
+      setMsg(msgEl, 'info', 'השרת מתעורר, זה עלול לקחת עד דקה…');
+    }, WAKE_AFTER_MS);
+    var killTimer = setTimeout(function () { if (ctrl) ctrl.abort(); }, TIMEOUT_MS);
+
+    return fetch(API + path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Access-Code': code },
+      body: JSON.stringify(body || {}),
+      cache: 'no-store',
+      signal: ctrl ? ctrl.signal : undefined
+    }).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (data) {
+        return { status: res.status, data: data };
+      });
+    }, function (err) {
+      throw (err && err.name === 'AbortError') ? 'timeout' : 'offline';
+    }).finally(function () {
+      clearTimeout(wakeTimer);
+      clearTimeout(killTimer);
+    });
+  }
+
+  function networkText(e) {
+    if (e === 'timeout') return 'השרת לא הגיב, נסו שוב';
+    if (!navigator.onLine) return 'אין חיבור לאינטרנט, נסו שוב כשיהיה חיבור';
+    return 'אין חיבור לשרת, נסו שוב';
+  }
+
+  // ── כניסה ──
+  $('toggle-code').addEventListener('click', function () {
+    var input = $('code');
+    var hidden = input.type === 'password';
+    input.type = hidden ? 'text' : 'password';
+    this.textContent = hidden ? 'הסתר' : 'הצג';
+  });
+
+  $('login-form').addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    var code = $('code').value.trim();
+    var btn = $('login-btn');
+    var msg = $('login-msg');
+    if (!code) return;
+    btn.disabled = true;
+    msg.hidden = true;
+    call('verify', code, {}, msg).then(function (r) {
+      if (r.status === 200 && r.data.ok) {
+        store(KEY_CODE, code);
+        store(KEY_NAME, r.data.name || '');
+        msg.hidden = true;
+        show('send');
+      } else if (r.status === 401) {
+        setMsg(msg, 'err', 'קוד לא תקין');
+      } else if (r.status === 429) {
+        setMsg(msg, 'err', 'יותר מדי ניסיונות, נסו שוב בעוד 15 דקות');
+      } else {
+        setMsg(msg, 'err', 'תקלה זמנית בשרת, נסו שוב');
+      }
+    }).catch(function (e) {
+      setMsg(msg, 'err', networkText(e));
+    }).finally(function () {
+      btn.disabled = false;
+    });
+  });
+
+  $('logout').addEventListener('click', function () { logout(); });
+
+  // ── שליחה ──
+  var textarea = $('message');
+  var sendBtn = $('send-btn');
+  var sending = false;
+
+  function refresh() {
+    $('count').textContent = textarea.value.length;
+    sendBtn.disabled = sending || !textarea.value.trim();
+  }
+  textarea.addEventListener('input', function () {
+    $('send-msg').hidden = true;
+    refresh();
+  });
+
+  $('clear-btn').addEventListener('click', function () {
+    textarea.value = '';
+    $('send-msg').hidden = true;
+    refresh();
+    textarea.focus();
+  });
+
+  if (navigator.clipboard && navigator.clipboard.readText) {
+    var pasteBtn = $('paste-btn');
+    pasteBtn.hidden = false;
+    pasteBtn.addEventListener('click', function () {
+      navigator.clipboard.readText().then(function (t) {
+        if (t) {
+          textarea.value = t.slice(0, 5000);
+          $('send-msg').hidden = true;
+          refresh();
+        }
+      }).catch(function () {
+        textarea.focus();
+      });
+    });
+  }
+
+  $('send-form').addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    var code = load(KEY_CODE);
+    var msg = $('send-msg');
+    if (!code) return logout();
+    if (!textarea.value.trim() || sending) return;
+
+    sending = true;
+    refresh();
+    msg.hidden = true;
+    call('submit', code, { message: textarea.value, website: $('website').value }, msg).then(function (r) {
+      if (r.status === 200 && r.data.ok) {
+        textarea.value = '';
+        setMsg(msg, 'ok', 'נשלח בהצלחה ✓');
+      } else if (r.status === 401) {
+        logout('הגישה בוטלה, פנו למנהל');
+      } else if (r.status === 429) {
+        setMsg(msg, 'err', r.data.error === 'too_many_attempts'
+          ? 'יותר מדי ניסיונות, נסו שוב בעוד 15 דקות'
+          : 'שלחתם הרבה בזמן קצר, המתינו דקה');
+      } else if (r.status === 400 && r.data.error === 'message_too_long') {
+        setMsg(msg, 'err', 'ההודעה ארוכה מדי');
+      } else if (r.status === 400 && r.data.error === 'empty_message') {
+        setMsg(msg, 'err', 'ההודעה ריקה');
+      } else {
+        setMsg(msg, 'err', 'תקלה זמנית בשרת, נסו שוב');
+      }
+    }).catch(function (e) {
+      setMsg(msg, 'err', networkText(e));
+    }).finally(function () {
+      sending = false;
+      refresh();
+    });
+  });
+
+  // ── הסבר התקנה באייפון (רק כשלא מותקן) ──
+  var isIOS = /iphone|ipad|ipod/i.test(navigator.userAgent);
+  var standalone = window.navigator.standalone === true ||
+    (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
+  if (isIOS && !standalone) $('install-ios').hidden = false;
+
+  // ── Service worker (scope /shibutz/ בלבד) ──
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', function () {
+      navigator.serviceWorker.register('/shibutz/sw.js', { scope: '/shibutz/' }).catch(function () {});
+    });
+  }
+
+  // ── התחלה ──
+  refresh();
+  show(load(KEY_CODE) ? 'send' : 'login');
+})();
+</script>
+</body>
+</html>

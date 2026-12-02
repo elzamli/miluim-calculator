@@ -61,7 +61,7 @@ X-Access-Code: 7Kq2m9
 | 200 | `{"ok": true}` | השורה נכתבה, בין אם הפירוק היה מלא ובין אם חלקי |
 | 400 | `{"ok": false, "error": "empty_message"}` / `{"ok": false, "error": "message_too_long"}` | הודעה ריקה, או מעל 5,000 תווים |
 | 401 | `{"ok": false, "error": "invalid_code"}` | קוד חסר, שגוי או חסום |
-| 413 | `{"ok": false, "error": "too_large"}` | גוף הבקשה מעל 10KB |
+| 413 | `{"ok": false, "error": "too_large"}` | גוף הבקשה מעל 24KB |
 | 429 | `{"ok": false, "error": "rate_limited", "retry_after": 60}` | חריגה מהגבלת קצב |
 | 503 | `{"ok": false, "error": "unavailable"}` | הכתיבה לגיליון נכשלה או הגדרות חסרות |
 

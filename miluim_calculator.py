@@ -281,6 +281,9 @@ def create_flask_app():
         )
         return jsonify({"ok": True})
 
+    from shibutz_app import shibutz_bp
+    app.register_blueprint(shibutz_bp)
+
     return app
 
 
