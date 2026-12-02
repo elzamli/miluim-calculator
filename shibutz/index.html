@@ -3,7 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>שיבוץ</title>
+<title>רותמים</title>
+<meta name="description" content="רותמים מלש&quot;בים ליחידות">
 <link rel="manifest" href="/shibutz/manifest.webmanifest">
 <meta name="theme-color" content="#eef3fb" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#0b1220" media="(prefers-color-scheme: dark)">
@@ -12,7 +13,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-title" content="שיבוץ">
+<meta name="apple-mobile-web-app-title" content="רותמים">
 <style>
   :root {
     color-scheme: light dark;
@@ -125,6 +126,14 @@
   }
   .hero h2 { margin: 18px 0 6px; font-size: 1.6rem; font-weight: 800; letter-spacing: -.02em; }
   .hero p { margin: 0; color: var(--muted); }
+  .hero h2 {
+    background: var(--grad); -webkit-background-clip: text; background-clip: text; color: transparent;
+    font-size: 2.1rem;
+  }
+  @media (prefers-color-scheme: dark) {
+    .hero h2 { background: linear-gradient(135deg, #93c5fd, #60a5fa); -webkit-background-clip: text; background-clip: text; }
+  }
+  .hero .tagline { font-weight: 600; font-size: 1.05rem; }
   @keyframes float { 50% { transform: translateY(-6px); } }
 
   .login-card { padding: 20px; }
@@ -252,7 +261,7 @@
 <body>
 
 <header class="topbar">
-  <div class="brand"><img src="/shibutz/icon-192.png" alt=""><span>שיבוץ</span></div>
+  <div class="brand"><img src="/shibutz/icon-192.png" alt=""><span>רותמים</span></div>
   <div class="chip" id="who" hidden>
     <span id="who-name"></span>
     <span class="avatar" id="who-avatar" aria-hidden="true"></span>
@@ -267,8 +276,8 @@
   <section id="screen-login" hidden>
     <div class="hero">
       <img src="/shibutz/icon-512.png" alt="">
-      <h2>ברוכים הבאים</h2>
-      <p>הזינו את הקוד האישי שקיבלתם מהמנהל</p>
+      <h2>רותמים</h2>
+      <p class="tagline">רותמים מלש"בים ליחידות</p>
     </div>
     <form id="login-form" class="glass login-card" autocomplete="off">
       <label class="field-label" for="code">קוד אישי</label>
@@ -282,7 +291,7 @@
         <button class="btn" id="login-btn" type="submit"><span class="label">כניסה</span><span class="spinner"></span></button>
       </div>
       <div class="msg" id="login-msg" role="status" hidden></div>
-      <p class="hint">מזינים את הקוד פעם אחת בלבד</p>
+      <p class="hint">הקוד האישי מתקבל מהמנהל ומוזן פעם אחת בלבד</p>
     </form>
     <div class="ios-tip" id="install-ios" hidden>
       להתקנה באייפון: לחצו על כפתור השיתוף ואז על <b>"הוספה למסך הבית"</b>

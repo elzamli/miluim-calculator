@@ -2,7 +2,7 @@
    כל שינוי בקבצי האפליקציה: להעלות את מספר הגרסה ב-CACHE. */
 'use strict';
 
-var CACHE = 'shibutz-v2';
+var CACHE = 'shibutz-v3';
 var PRECACHE = [
   '/shibutz/',
   '/shibutz/manifest.webmanifest',
