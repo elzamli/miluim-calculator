@@ -285,6 +285,7 @@ def test_a14_unavailable(client, monkeypatch):
 def test_a16_static_whitelist(client):
     assert client.get("/shibutz/").status_code == 200
     assert client.get("/shibutz/sw.js").status_code == 200
+    assert client.get("/shibutz/icon-192.png?v=4").status_code == 200
     m = client.get("/shibutz/manifest.webmanifest")
     assert m.status_code == 200 and m.mimetype == "application/manifest+json"
     assert client.get("/shibutz/fields.json").status_code == 404

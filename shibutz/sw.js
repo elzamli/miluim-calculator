@@ -1,14 +1,16 @@
 /* Service worker של מסך שיבוץ. ה-scope הוא /shibutz/ בלבד.
-   כל שינוי בקבצי האפליקציה: להעלות את מספר הגרסה ב-CACHE. */
+   כל שינוי בקבצי האפליקציה: להעלות את מספר הגרסה ב-CACHE.
+   שינוי אייקון: גם להעלות את ?v= בכתובות האייקונים (כאן, ב-index.html וב-manifest),
+   כי ה-CDN של Render שומר אייקונים לשבוע לפי הכתובת. */
 'use strict';
 
-var CACHE = 'shibutz-v4';
+var CACHE = 'shibutz-v5';
 var PRECACHE = [
   '/shibutz/',
   '/shibutz/manifest.webmanifest',
-  '/shibutz/icon-192.png',
-  '/shibutz/icon-512.png',
-  '/shibutz/icon-maskable-512.png'
+  '/shibutz/icon-192.png?v=4',
+  '/shibutz/icon-512.png?v=4',
+  '/shibutz/icon-maskable-512.png?v=4'
 ];
 
 self.addEventListener('install', function (event) {
