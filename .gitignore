@@ -4,3 +4,6 @@ sa.json
 
 # Python cache
 __pycache__/
+
+# Google Cloud key downloads (e.g. shibutz-516514-35eff80e5439.json)
+shibutz-[0-9]*-*.json
