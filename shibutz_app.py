@@ -44,6 +44,8 @@ STATUS_PARTIAL = "חלקי"
 NOTES_KEY = "notes"
 ERRORS_COLUMN = "תיאור שגיאה"
 ERRORS_SEPARATOR = "; "
+ID_KEY = "candidate_id"
+CONFIRMED_INVALID_ID_NOTE = 'המשתמש אישר "שלח בכל זאת" למרות ת"ז לא תקינה'
 
 # קבצים סטטיים מותרים: שם → (Content-Type, Cache-Control)
 _NO_CACHE = "no-cache"
@@ -102,6 +104,10 @@ def israeli_id_valid(digits9):
     return total % 10 == 0
 
 
+# נייד 05X, מספרי 07X (10 ספרות), קווי 02/03/04/08/09 (9 ספרות)
+_IL_PHONE = re.compile(r"0[57]\d{8}|0[23489]\d{7}")
+
+
 def _validate(field, raw):
     """
     מחזיר (ערך מנורמל, None) אם תקין, אחרת (None, תיאור הבעיה).
@@ -126,15 +132,15 @@ def _validate(field, raw):
                           "כנראה חסרה ספרה או שיש טעות הקלדה")
         return padded, None
 
-    if ftype == "il_mobile":
+    if ftype == "il_phone":
         phone = re.sub(r"[\s\-().]", "", value)
         if phone.startswith("+972"):
             phone = "0" + phone[4:]
-        elif phone.startswith("972") and len(phone) == 12:
+        elif phone.startswith("972") and len(phone) in (11, 12):
             phone = "0" + phone[3:]
-        if re.fullmatch(r"05\d{8}", phone):
+        if _IL_PHONE.fullmatch(phone):
             return phone, None
-        return None, "לא מספר נייד ישראלי תקין (05 ועוד 8 ספרות)"
+        return None, "לא מספר טלפון ישראלי תקין (נייד או קווי)"
 
     # text
     if not multiline:
@@ -181,6 +187,7 @@ def parse_message(message):
 
     values = {}
     errors = []
+    invalid = {}  # key → תיאור הבעיה, רק לשורה שקיימת פעם אחת וערכה לא תקין
     for field in FIELDS:
         key, column = field["key"], field["column"]
         if counts[key] > 1:
@@ -196,6 +203,7 @@ def parse_message(message):
         valid, problem = _validate(field, joined)
         if problem:
             errors.append(f"{column}: {problem}")
+            invalid[key] = problem
         else:
             values[key] = valid
 
@@ -210,7 +218,7 @@ def parse_message(message):
         notes_cell = text.strip()
 
     return {"status": status, "values": values, "notes_cell": notes_cell,
-            "errors": errors}
+            "errors": errors, "invalid": invalid}
 
 
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
@@ -535,6 +543,15 @@ def api_submit():
         return _err(400, "message_too_long")
 
     parsed = parse_message(message)
+
+    # ת"ז לא תקינה: אזהרה למשתמש, שיכול לתקן או לאשר "שלח בכל זאת" (specs/shibutz/09 ש1)
+    id_problem = parsed["invalid"].get(ID_KEY)
+    if id_problem:
+        if data.get("confirm_invalid_id") is not True:
+            _log(f"submit warned reason=invalid_id sender={name} ip={ip}")
+            return _err(422, "invalid_id", detail=id_problem)
+        parsed["errors"].append(CONFIRMED_INVALID_ID_NOTE)
+
     try:
         append_data_row(build_row(parsed, name))
     except SheetsUnavailable as e:

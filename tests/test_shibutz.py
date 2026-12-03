@@ -115,8 +115,21 @@ def test_m9_bad_id_checksum():
     _assert_partial(parse_message(text), "candidate_id", text)
 
 
-def test_m10_landline_phone():
-    text = msg(requester_phone="*טלפון מבקש(שולח ההודעה):* 03-1234567")
+@pytest.mark.parametrize("raw, expected", [
+    ("03-1234567", "031234567"),        # קווי
+    ("+972-3-123-4567", "031234567"),   # קווי בפורמט בינלאומי
+    ("97231234567", "031234567"),        # קווי עם 972 בלי +
+    ("077-1234567", "0771234567"),      # 07X
+])
+def test_m10_landline_phone(raw, expected):
+    r = parse_message(msg(requester_phone=f"*טלפון מבקש(שולח ההודעה):* {raw}"))
+    assert r["status"] == STATUS_FULL
+    assert r["values"]["requester_phone"] == expected
+
+
+@pytest.mark.parametrize("raw", ["12345", "01-1234567", "0612345678", "05012345"])
+def test_m10b_invalid_phone(raw):
+    text = msg(requester_phone=f"*טלפון מבקש(שולח ההודעה):* {raw}")
     _assert_partial(parse_message(text), "requester_phone", text)
 
 
@@ -203,11 +216,11 @@ def test_error_id_not_digits_and_too_long():
 
 def test_error_missing_line_and_phone_and_unrecognized():
     text = "היי\n" + msg(desired_unit="*יחידה רצויה* גבעתי",
-                         requester_phone="*טלפון מבקש(שולח ההודעה):* 03-1234567")
+                         requester_phone="*טלפון מבקש(שולח ההודעה):* 12345")
     errors = parse_message(text)["errors"]
     assert errors == [
         "יחידה רצויה: חסרה שורה (או שהמבנה שלה לא *תווית:* ערך)",
-        "טלפון מבקש: לא מספר נייד ישראלי תקין (05 ועוד 8 ספרות)",
+        "טלפון מבקש: לא מספר טלפון ישראלי תקין (נייד או קווי)",
         "שורות שלא זוהו: 2 (המבנה הנדרש: *תווית:* ערך)",
     ]
 
@@ -323,6 +336,40 @@ def test_a6_partial_is_accepted(client):
     r = post(client, "submit", "TEST01", {"message": msg(requester_phone=None)})
     assert r.status_code == 200
     assert client.rows[0][2] == STATUS_PARTIAL
+
+
+BAD_ID_MSG = msg(candidate_id="*תעודת זהות מלשב:* 12345678")
+
+
+def test_invalid_id_warns_without_writing(client):
+    r = post(client, "submit", "TEST01", {"message": BAD_ID_MSG})
+    assert r.status_code == 422 and r.json["error"] == "invalid_id"
+    assert r.json["detail"].startswith("ספרת ביקורת שגויה (8 ספרות)")
+    assert "12345678" not in r.json["detail"]
+    assert client.rows == []
+
+
+def test_invalid_id_confirmed_is_written(client):
+    r = post(client, "submit", "TEST01", {"message": BAD_ID_MSG, "confirm_invalid_id": True})
+    assert r.status_code == 200
+    row = client.rows[0]
+    assert row[2] == STATUS_PARTIAL and row[4] == ""   # עמודת ת"ז נשארת ריקה
+    assert row[-1].endswith(sa.CONFIRMED_INVALID_ID_NOTE)
+
+
+def test_confirm_flag_must_be_true(client):
+    r = post(client, "submit", "TEST01", {"message": BAD_ID_MSG, "confirm_invalid_id": "yes"})
+    assert r.status_code == 422
+
+
+def test_missing_id_line_is_not_warned(client):
+    r = post(client, "submit", "TEST01", {"message": msg(candidate_id=None)})
+    assert r.status_code == 200 and client.rows[0][2] == STATUS_PARTIAL
+
+
+def test_other_errors_are_not_warned(client):
+    text = msg(requester_phone="*טלפון מבקש(שולח ההודעה):* 12345")
+    assert post(client, "submit", "TEST01", {"message": text}).status_code == 200
 
 
 def test_a8_too_long(client):
