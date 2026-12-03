@@ -42,6 +42,8 @@ LIMIT_SUBMIT_PER_IP_MIN = (20, 60)
 STATUS_FULL = "תקין"
 STATUS_PARTIAL = "חלקי"
 NOTES_KEY = "notes"
+ERRORS_COLUMN = "תיאור שגיאה"
+ERRORS_SEPARATOR = "; "
 
 # קבצים סטטיים מותרים: שם → (Content-Type, Cache-Control)
 _NO_CACHE = "no-cache"
@@ -101,17 +103,28 @@ def israeli_id_valid(digits9):
 
 
 def _validate(field, raw):
-    """מחזיר ערך מנורמל אם תקין, אחרת None."""
+    """
+    מחזיר (ערך מנורמל, None) אם תקין, אחרת (None, תיאור הבעיה).
+    התיאור לא כולל את הערך עצמו.
+    """
     multiline = bool(field.get("multiline"))
     value = _strip_controls(raw, multiline).strip()
     ftype = field.get("type", "text")
 
+    if not value:
+        return None, "ריק"
+
     if ftype == "israeli_id":
         digits = re.sub(r"[\s\-]", "", value)
-        if not re.fullmatch(r"\d{1,9}", digits):
-            return None
-        digits = digits.zfill(9)
-        return digits if israeli_id_valid(digits) else None
+        if not re.fullmatch(r"\d+", digits):
+            return None, "מכיל תווים שאינם ספרות"
+        if len(digits) > 9:
+            return None, f"יותר מ-9 ספרות ({len(digits)})"
+        padded = digits.zfill(9)
+        if not israeli_id_valid(padded):
+            return None, (f"ספרת ביקורת שגויה ({len(digits)} ספרות), "
+                          "כנראה חסרה ספרה או שיש טעות הקלדה")
+        return padded, None
 
     if ftype == "il_mobile":
         phone = re.sub(r"[\s\-().]", "", value)
@@ -119,29 +132,32 @@ def _validate(field, raw):
             phone = "0" + phone[4:]
         elif phone.startswith("972") and len(phone) == 12:
             phone = "0" + phone[3:]
-        return phone if re.fullmatch(r"05\d{8}", phone) else None
+        if re.fullmatch(r"05\d{8}", phone):
+            return phone, None
+        return None, "לא מספר נייד ישראלי תקין (05 ועוד 8 ספרות)"
 
     # text
     if not multiline:
         value = re.sub(r"\s+", " ", value)
-    if len(value) < int(field.get("minLength", 0)):
-        return None
+    min_len = int(field.get("minLength", 0))
+    if len(value) < min_len:
+        return None, f"קצר מדי (לפחות {min_len} תווים)"
     if "maxLength" in field and len(value) > int(field["maxLength"]):
-        return None
-    return value
+        return None, f"ארוך מדי (עד {field['maxLength']} תווים)"
+    return value, None
 
 
 def parse_message(message):
     """
     מפרק הודעה לפי specs/shibutz/08-parsing.md.
     מחזיר dict: status ('תקין'/'חלקי'), values (key → ערך תקין בלבד),
-    notes_cell (מה שנכתב לעמודת ההערות).
+    notes_cell (מה שנכתב לעמודת ההערות), errors (תיאורי הבעיות, ריק אם תקין).
     """
     text = normalize_text(message)
 
     raw = {}            # key → רשימת שורות
     counts = defaultdict(int)
-    unrecognized = False
+    unrecognized = 0
     multiline_key = None
 
     for line in text.split("\n"):
@@ -161,36 +177,40 @@ def parse_message(message):
         elif multiline_key:
             raw[multiline_key].append(line)
         elif line.strip():
-            unrecognized = True
+            unrecognized += 1
 
     values = {}
-    complete = not unrecognized
+    errors = []
     for field in FIELDS:
-        key = field["key"]
+        key, column = field["key"], field["column"]
         if counts[key] > 1:
-            complete = False
+            errors.append(f"{column}: מופיע {counts[key]} פעמים")
             continue
         if key not in raw:
             if field.get("required"):
-                complete = False
+                errors.append(f"{column}: חסרה שורה (או שהמבנה שלה לא *תווית:* ערך)")
             continue
         joined = "\n".join(raw[key]).strip()
         if not joined and not field.get("required"):
             continue
-        valid = _validate(field, joined)
-        if valid is None:
-            complete = False
+        valid, problem = _validate(field, joined)
+        if problem:
+            errors.append(f"{column}: {problem}")
         else:
             values[key] = valid
 
-    if complete:
+    if unrecognized:
+        errors.append(f"שורות שלא זוהו: {unrecognized} (המבנה הנדרש: *תווית:* ערך)")
+
+    if not errors:
         status = STATUS_FULL
         notes_cell = values.get(NOTES_KEY, "")
     else:
         status = STATUS_PARTIAL
         notes_cell = text.strip()
 
-    return {"status": status, "values": values, "notes_cell": notes_cell}
+    return {"status": status, "values": values, "notes_cell": notes_cell,
+            "errors": errors}
 
 
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
@@ -203,7 +223,8 @@ def sheet_safe(value):
 
 
 def header_row():
-    return ["timestamp", "sender", "סטטוס"] + [f["column"] for f in FIELDS]
+    return (["timestamp", "sender", "סטטוס"] + [f["column"] for f in FIELDS]
+            + [ERRORS_COLUMN])
 
 
 def build_row(parsed, sender, now=None):
@@ -214,6 +235,7 @@ def build_row(parsed, sender, now=None):
             row.append(parsed["notes_cell"])
         else:
             row.append(parsed["values"].get(f["key"], ""))
+    row.append(ERRORS_SEPARATOR.join(parsed.get("errors", [])))
     return [sheet_safe(v) for v in row]
 
 
@@ -292,13 +314,29 @@ def load_users():
     return users
 
 
+def _ensure_header(ws):
+    """
+    לשונית ריקה: כותב את שורת הכותרות.
+    כותרות קיימות שהן התחלה של הכותרות הנוכחיות (למשל מלפני שנוספה עמודת
+    "תיאור שגיאה"): משלים את העמודות החסרות בסוף. בכל מצב אחר לא נוגע.
+    """
+    expected = header_row()
+    existing = [c.strip() for c in ws.row_values(1)]
+    if not existing:
+        ws.append_row(expected, value_input_option="RAW", table_range="A1")
+    elif len(existing) < len(expected) and existing == expected[:len(existing)]:
+        ws.update(values=[expected], range_name="A1", value_input_option="RAW")
+        _log(f"header extended from {len(existing)} to {len(expected)} columns")
+    elif existing != expected:
+        _log("warning data header differs from fields.json, left unchanged")
+
+
 def append_data_row(row):
     global _header_checked
     try:
         ws = _tab("SHIBUTZ_DATA_TAB", "data")
         if not _header_checked:
-            if not ws.row_values(1):
-                ws.append_row(header_row(), value_input_option="RAW", table_range="A1")
+            _ensure_header(ws)
             _header_checked = True
         ws.append_row(row, value_input_option="RAW", table_range="A1")
     except SheetsUnavailable:

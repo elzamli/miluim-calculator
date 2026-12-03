@@ -176,8 +176,86 @@ def test_sheet_safe_formula_prefix():
 def test_build_row_layout():
     row = sa.build_row(parse_message(msg()), "בודק א")
     assert row[1:] == ["בודק א", STATUS_FULL, "ישראל ישראלי", VALID_ID, "גבעתי",
-                       "משה כהן", VALID_PHONE, "ביקש להגיע לגדוד שקד"]
+                       "משה כהן", VALID_PHONE, "ביקש להגיע לגדוד שקד", ""]
     assert len(row) == len(sa.header_row())
+    assert sa.header_row()[-1] == sa.ERRORS_COLUMN
+
+
+# ─────────────── תיאור שגיאה ───────────────
+
+def test_errors_empty_when_full():
+    assert parse_message(msg())["errors"] == []
+
+
+def test_error_id_checksum_with_digit_count():
+    r = parse_message(msg(candidate_id="*תעודת זהות מלשב:* 12345678"))
+    assert len(r["errors"]) == 1
+    assert r["errors"][0].startswith('ת"ז מלש"ב: ספרת ביקורת שגויה (8 ספרות)')
+    assert "12345678" not in r["errors"][0]  # הערך עצמו לא נכתב בתיאור
+
+
+def test_error_id_not_digits_and_too_long():
+    r = parse_message(msg(candidate_id="*תעודת זהות מלשב:* 12a45"))
+    assert "שאינם ספרות" in r["errors"][0]
+    r = parse_message(msg(candidate_id="*תעודת זהות מלשב:* 1234567890"))
+    assert "יותר מ-9 ספרות (10)" in r["errors"][0]
+
+
+def test_error_missing_line_and_phone_and_unrecognized():
+    text = "היי\n" + msg(desired_unit="*יחידה רצויה* גבעתי",
+                         requester_phone="*טלפון מבקש(שולח ההודעה):* 03-1234567")
+    errors = parse_message(text)["errors"]
+    assert errors == [
+        "יחידה רצויה: חסרה שורה (או שהמבנה שלה לא *תווית:* ערך)",
+        "טלפון מבקש: לא מספר נייד ישראלי תקין (05 ועוד 8 ספרות)",
+        "שורות שלא זוהו: 2 (המבנה הנדרש: *תווית:* ערך)",
+    ]
+
+
+def test_error_duplicate_and_length():
+    text = msg(desired_unit="*יחידה רצויה:* א") + "\n*שם המלשב:* מישהו אחר"
+    errors = parse_message(text)["errors"]
+    assert 'שם המלש"ב: מופיע 2 פעמים' in errors
+    assert "יחידה רצויה: קצר מדי (לפחות 2 תווים)" in errors
+
+
+def test_error_column_in_row():
+    r = parse_message(msg(requester_phone=None))
+    row = sa.build_row(r, "בודק א")
+    assert row[-1] == "טלפון מבקש: חסרה שורה (או שהמבנה שלה לא *תווית:* ערך)"
+
+
+class FakeWs:
+    def __init__(self, header):
+        self.header, self.appended, self.updated = header, [], []
+
+    def row_values(self, n):
+        return list(self.header)
+
+    def append_row(self, row, **kw):
+        self.appended.append(row)
+
+    def update(self, values=None, range_name=None, **kw):
+        self.updated.append((range_name, values))
+
+
+def test_header_written_when_empty():
+    ws = FakeWs([])
+    sa._ensure_header(ws)
+    assert ws.appended == [sa.header_row()] and ws.updated == []
+
+
+def test_header_extended_for_old_sheet():
+    ws = FakeWs(sa.header_row()[:-1])  # גיליון מלפני עמודת תיאור השגיאה
+    sa._ensure_header(ws)
+    assert ws.updated == [("A1", [sa.header_row()])] and ws.appended == []
+
+
+def test_header_untouched_when_different():
+    for header in (sa.header_row(), ["משהו", "אחר"]):
+        ws = FakeWs(header)
+        sa._ensure_header(ws)
+        assert ws.updated == [] and ws.appended == []
 
 
 # ─────────────── API ───────────────
