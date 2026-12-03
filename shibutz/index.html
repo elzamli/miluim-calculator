@@ -242,10 +242,21 @@
   @keyframes rise { from { opacity: 0; transform: translateY(6px); } }
 
   .hint { color: var(--muted); font-size: .85rem; text-align: center; margin: 14px 0 0; }
-  .ios-tip {
-    margin-top: 16px; padding: 14px 16px; border-radius: 16px; font-size: .9rem;
-    background: var(--info-bg); color: var(--info); text-align: center;
+
+  /* ── כרטיס התקנה ── */
+  .install {
+    display: grid; grid-template-columns: auto 1fr auto; gap: 4px 12px; align-items: center;
+    padding: 14px; margin: 4px 0 16px;
+    border-color: rgba(47,128,237,.35);
+    animation: rise .3s ease-out;
   }
+  .install > img { width: 46px; height: 46px; border-radius: 12px; }
+  .install-title { display: block; font-weight: 800; font-size: 1rem; }
+  .install-sub { display: block; color: var(--muted); font-size: .86rem; line-height: 1.5; margin-top: 2px; }
+  .install-sub b { color: var(--text); }
+  .install-sub svg { width: 16px; height: 16px; vertical-align: -3px; color: var(--info); }
+  .install-x { align-self: start; }
+  .install .btn { grid-column: 1 / -1; margin-top: 10px; padding: 13px 18px; }
 
   /* ── success overlay ── */
   .success {
@@ -291,6 +302,22 @@
 </header>
 
 <main>
+  <!-- כרטיס התקנה: מוצג רק בדפדפן (לא באפליקציה המותקנת). התוכן לפי סוג הטלפון והדפדפן -->
+  <div class="glass install" id="install" hidden>
+    <img src="/shibutz/icon-192.png?v=4" alt="">
+    <div>
+      <span class="install-title">התקינו את רותמים בטלפון</span>
+      <span class="install-sub" id="install-sub"></span>
+    </div>
+    <button type="button" class="icon-btn install-x" id="install-x" aria-label="לא עכשיו">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+    </button>
+    <button type="button" class="btn" id="install-btn" hidden>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
+      <span class="label">התקנת האפליקציה</span>
+    </button>
+  </div>
+
   <!-- מסך 1: כניסה -->
   <section id="screen-login" hidden>
     <div class="hero">
@@ -312,9 +339,6 @@
       <div class="msg" id="login-msg" role="status" hidden></div>
       <p class="hint">הקוד האישי מתקבל מהמנהל ומוזן פעם אחת בלבד</p>
     </form>
-    <div class="ios-tip" id="install-ios" hidden>
-      להתקנה באייפון: לחצו על כפתור השיתוף ואז על <b>"הוספה למסך הבית"</b>
-    </div>
   </section>
 
   <!-- מסך 2: שליחת הודעה -->
@@ -599,11 +623,78 @@
     });
   }
 
-  // ── הסבר התקנה באייפון (רק כשלא מותקן) ──
-  var isIOS = /iphone|ipad|ipod/i.test(navigator.userAgent);
+  // ── כרטיס התקנה ──
+  // Chrome / Samsung Internet / Edge באנדרואיד: כפתור שפותח את חלון ההתקנה של הדפדפן.
+  // אייפון, דפדפן בתוך אפליקציה, או דפדפן בלי תמיכה: הוראות קצרות במקום כפתור.
+  var ua = navigator.userAgent;
+  var isIOS = /iphone|ipad|ipod/i.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  var isAndroid = /android/i.test(ua);
+  var isInApp = /FBAN|FBAV|Instagram|Line\/|; wv\)/i.test(ua);
   var standalone = window.navigator.standalone === true ||
     (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
-  if (isIOS && !standalone) $('install-ios').hidden = false;
+  var KEY_INSTALL_LATER = 'shibutz_install_later';
+  var LATER_MS = 3 * 24 * 60 * 60 * 1000;
+  var installCard = $('install');
+  var installBtn = $('install-btn');
+  var deferredPrompt = null;
+
+  var SHARE_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v13"/><path d="m7 8 5-5 5 5"/><path d="M5 12v7a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-7"/></svg>';
+  var INSTALL_TEXT = {
+    prompt: 'פתיחה מהירה ממסך הבית, כמו כל אפליקציה',
+    ios: 'לחצו על כפתור השיתוף ' + SHARE_ICON + ' ואז על <b>"הוספה למסך הבית"</b>',
+    inapp: 'כדי להתקין, פתחו את הקישור בדפדפן: בתפריט <b>⋮</b> בחרו <b>"פתיחה בדפדפן"</b>',
+    menu: 'בתפריט הדפדפן (<b>⋮</b> או <b>☰</b>) בחרו <b>"התקנה"</b> או <b>"הוספה למסך הבית"</b>. כבר מותקנת? פתחו אותה ממסך הבית'
+  };
+
+  function laterRecently() {
+    var t = Number(load(KEY_INSTALL_LATER) || 0);
+    return t && Date.now() - t < LATER_MS;
+  }
+
+  function showInstall(mode) {
+    if (standalone || laterRecently()) return;
+    $('install-sub').innerHTML = INSTALL_TEXT[mode]; // טקסט קבוע בלבד, בלי קלט משתמש
+    installBtn.hidden = mode !== 'prompt';
+    installCard.hidden = false;
+  }
+
+  function hideInstall() { installCard.hidden = true; }
+
+  window.addEventListener('beforeinstallprompt', function (e) {
+    e.preventDefault();          // במקום הבאנר הקטן של הדפדפן, הכפתור שלנו
+    deferredPrompt = e;
+    showInstall('prompt');
+  });
+
+  window.addEventListener('appinstalled', function () {
+    deferredPrompt = null;
+    hideInstall();
+  });
+
+  installBtn.addEventListener('click', function () {
+    if (!deferredPrompt) return showInstall('menu');
+    var p = deferredPrompt;
+    deferredPrompt = null;        // אפשר להציג את חלון ההתקנה פעם אחת בלבד
+    p.prompt();
+    p.userChoice.then(function (choice) {
+      if (choice && choice.outcome === 'accepted') hideInstall();
+      else showInstall('menu');
+    }).catch(function () { showInstall('menu'); });
+  });
+
+  $('install-x').addEventListener('click', function () {
+    store(KEY_INSTALL_LATER, String(Date.now()));
+    hideInstall();
+  });
+
+  if (!standalone) {
+    if (isIOS) showInstall('ios');
+    else if (isInApp) showInstall('inapp');
+    else if (isAndroid) {
+      // אם הדפדפן לא הציע התקנה תוך כמה שניות: הוראות דרך התפריט
+      setTimeout(function () { if (!deferredPrompt && installCard.hidden) showInstall('menu'); }, 3500);
+    }
+  }
 
   // ── Service worker (scope /shibutz/ בלבד) ──
   if ('serviceWorker' in navigator) {
