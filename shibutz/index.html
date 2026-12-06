@@ -416,13 +416,33 @@
   function store(k, v) { try { v === null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch (e) {} }
   function load(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
 
+  /* הקוד האישי והשם: באפליקציה מותקנת נשמרים במכשיר (פעם אחת).
+     בלשונית דפדפן רגילה הקוד השמור לא משמש, וקוד שהוקלד נשמר רק עד סגירת הלשונית.
+     כך, אחרי הסרת האפליקציה, כניסה מהדפדפן מחייבת קוד (באנדרואיד האחסון משותף לשניהם). */
+  var IS_APP = window.navigator.standalone === true || !!(window.matchMedia &&
+    (window.matchMedia('(display-mode: standalone)').matches ||
+     window.matchMedia('(display-mode: fullscreen)').matches ||
+     window.matchMedia('(display-mode: minimal-ui)').matches));
+
+  function credStorage() { return IS_APP ? window.localStorage : window.sessionStorage; }
+  function saveCred(k, v) {
+    try { var st = credStorage(); v === null ? st.removeItem(k) : st.setItem(k, v); } catch (e) {}
+  }
+  function loadCred(k) { try { return credStorage().getItem(k); } catch (e) { return null; } }
+  function clearCredEverywhere() {
+    [KEY_CODE, KEY_NAME].forEach(function (k) {
+      try { localStorage.removeItem(k); } catch (e) {}
+      try { sessionStorage.removeItem(k); } catch (e) {}
+    });
+  }
+
   function show(name) {
     screens.login.hidden = name !== 'login';
     screens.send.hidden = name !== 'send';
     $('dock').hidden = name !== 'send';
     var who = $('who');
     if (name === 'send') {
-      var n = load(KEY_NAME) || '';
+      var n = loadCred(KEY_NAME) || '';
       $('who-name').textContent = n;
       $('who-avatar').textContent = n.trim().charAt(0) || '?';
       who.hidden = false;
@@ -443,8 +463,7 @@
   }
 
   function logout(reasonText) {
-    store(KEY_CODE, null);
-    store(KEY_NAME, null);
+    clearCredEverywhere();
     $('code').value = '';
     if (reasonText) setMsg($('login-msg'), 'err', reasonText);
     else $('login-msg').hidden = true;
@@ -525,8 +544,8 @@
     msg.hidden = true;
     call('verify', code, {}, msg).then(function (r) {
       if (r.status === 200 && r.data.ok) {
-        store(KEY_CODE, code);
-        store(KEY_NAME, r.data.name || '');
+        saveCred(KEY_CODE, code);
+        saveCred(KEY_NAME, r.data.name || '');
         msg.hidden = true;
         show('send');
         onSendScreen();
@@ -593,7 +612,7 @@
   var KEY_TEMPLATE = 'shibutz_template';
 
   function fetchTemplate(quiet) {
-    var code = load(KEY_CODE);
+    var code = loadCred(KEY_CODE);
     if (!code) return Promise.reject('no_code');
     // טעינה ברקע: בלי הודעת "השרת מתעורר" על המסך
     var msgEl = quiet ? document.createElement('div') : $('send-msg');
@@ -677,7 +696,7 @@
   $('id-force').addEventListener('click', function () { send(true); });
 
   function send(confirmInvalidId) {
-    var code = load(KEY_CODE);
+    var code = loadCred(KEY_CODE);
     var msg = $('send-msg');
     if (!code) return logout();
     if (!textarea.value.trim() || sending) return;
@@ -729,8 +748,7 @@
   var isIOS = /iphone|ipad|ipod/i.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
   var isAndroid = /android/i.test(ua);
   var isInApp = /FBAN|FBAV|Instagram|Line\/|; wv\)/i.test(ua);
-  var standalone = window.navigator.standalone === true ||
-    (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
+  var standalone = IS_APP;
   var KEY_INSTALL_LATER = 'shibutz_install_later';
   var LATER_MS = 3 * 24 * 60 * 60 * 1000;
   var installCard = $('install');
@@ -768,6 +786,8 @@
   window.addEventListener('appinstalled', function () {
     deferredPrompt = null;
     hideInstall();
+    // התקנה חדשה: מוחקים קוד שמור, כדי שהאפליקציה המותקנת תבקש אותו בכניסה הראשונה
+    try { localStorage.removeItem(KEY_CODE); localStorage.removeItem(KEY_NAME); } catch (e) {}
   });
 
   installBtn.addEventListener('click', function () {
@@ -804,7 +824,7 @@
 
   // ── התחלה ──
   refresh();
-  if (load(KEY_CODE)) {
+  if (loadCred(KEY_CODE)) {
     show('send');
     onSendScreen();
   } else {
