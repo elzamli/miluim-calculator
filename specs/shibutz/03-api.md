@@ -36,6 +36,14 @@ X-Access-Code: 7Kq2m9
 
 ---
 
+## `POST /shibutz/api/template`
+תבנית ההודעה עם נתוני דמה, לכפתור "תבנית". דורש `X-Access-Code`, כמו `verify`.
+
+| קוד | גוף |
+|---|---|
+| 200 | `{"ok": true, "template": "*שם המלשב:* ישראל ישראלי\n*תעודת זהות מלשב:* 000000000\n…"}` |
+| 401 / 429 / 503 | כמו ב-`verify` |
+
 ## `POST /shibutz/api/submit`
 שליחת טופס.
 

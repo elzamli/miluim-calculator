@@ -4,7 +4,7 @@
    כי ה-CDN של Render שומר אייקונים לשבוע לפי הכתובת. */
 'use strict';
 
-var CACHE = 'shibutz-v7';
+var CACHE = 'shibutz-v8';
 var PRECACHE = [
   '/shibutz/',
   '/shibutz/manifest.webmanifest',

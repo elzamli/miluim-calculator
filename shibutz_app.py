@@ -16,7 +16,7 @@ import threading
 import time
 import unicodedata
 from collections import defaultdict, deque
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from flask import Blueprint, jsonify, request, send_from_directory
@@ -45,6 +45,10 @@ NOTES_KEY = "notes"
 ERRORS_COLUMN = "תיאור שגיאה"
 ERRORS_SEPARATOR = "; "
 ID_KEY = "candidate_id"
+DUPLICATE_WINDOW_DAYS = 30
+DUPLICATE_CACHE_SECONDS = 60
+TIMESTAMP_FORMAT = "%Y-%m-%d %H:%M:%S"
+DUPLICATE_NOTE = "נשלחה כבר ב-"
 CONFIRMED_INVALID_ID_NOTE = 'המשתמש אישר "שלח בכל זאת" למרות ת"ז לא תקינה'
 
 # קבצים סטטיים מותרים: שם → (Content-Type, Cache-Control)
@@ -67,6 +71,7 @@ def _load_fields_config():
 FIELDS_CONFIG = _load_fields_config()
 FIELDS = FIELDS_CONFIG["fields"]
 MAX_MESSAGE_LENGTH = int(FIELDS_CONFIG.get("maxMessageLength", 5000))
+ID_COLUMN = next(f["column"] for f in FIELDS if f["key"] == ID_KEY)
 
 
 # ─────────────────────────────────────────────
@@ -153,6 +158,21 @@ def _validate(field, raw):
     return value, None
 
 
+DUMMY_VALUE_PROBLEM = "ערך דמה מהתבנית לא הוחלף"
+
+# ערכי דמה שאסור שיגיעו כמו שהם (rejectExample: ת"ז וטלפון, שאינם יכולים להיות אמיתיים),
+# מנורמלים כמו ערך אמיתי. שם או יחידה מהתבנית יכולים להיות אמיתיים, ולכן לא נבדקים.
+_EXAMPLES = {
+    f["key"]: (_validate(f, f["example"])[0] or f["example"])
+    for f in FIELDS if f.get("example") and f.get("rejectExample")
+}
+
+
+def template_text():
+    """תבנית ההודעה עם נתוני דמה, לפי סדר השדות ב-fields.json."""
+    return "\n".join(f"*{f['label']}:* {f.get('example', '')}".rstrip() for f in FIELDS)
+
+
 def parse_message(message):
     """
     מפרק הודעה לפי specs/shibutz/08-parsing.md.
@@ -201,6 +221,8 @@ def parse_message(message):
         if not joined and not field.get("required"):
             continue
         valid, problem = _validate(field, joined)
+        if not problem and key in _EXAMPLES and valid == _EXAMPLES[key]:
+            valid, problem = None, DUMMY_VALUE_PROBLEM
         if problem:
             errors.append(f"{column}: {problem}")
             invalid[key] = problem
@@ -237,7 +259,7 @@ def header_row():
 
 def build_row(parsed, sender, now=None):
     now = now or datetime.now(TZ)
-    row = [now.strftime("%Y-%m-%d %H:%M:%S"), sender, parsed["status"]]
+    row = [now.strftime(TIMESTAMP_FORMAT), sender, parsed["status"]]
     for f in FIELDS:
         if f["key"] == NOTES_KEY:
             row.append(parsed["notes_cell"])
@@ -339,6 +361,76 @@ def _ensure_header(ws):
         _log("warning data header differs from fields.json, left unchanged")
 
 
+def _col_letter(index0):
+    letters = ""
+    n = index0 + 1
+    while n:
+        n, rem = divmod(n - 1, 26)
+        letters = chr(ord("A") + rem) + letters
+    return letters
+
+
+def load_recent_rows():
+    """קורא מהגיליון זוגות (timestamp, ת"ז) של כל השורות הקיימות. קריאה אחת."""
+    header = header_row()
+    id_col = _col_letter(header.index(ID_COLUMN))
+    try:
+        ws = _tab("SHIBUTZ_DATA_TAB", "data")
+        ts_values, id_values = ws.batch_get([f"A2:A", f"{id_col}2:{id_col}"])
+    except SheetsUnavailable:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise SheetsUnavailable(f"{type(e).__name__}: {e}") from e
+    cell = lambda rows, i: (rows[i][0].strip() if i < len(rows) and rows[i] else "")  # noqa: E731
+    return [(cell(ts_values, i), cell(id_values, i)) for i in range(len(ts_values))]
+
+
+_dup_lock = threading.Lock()
+_dup_cache = {"at": 0.0, "rows": None}
+
+
+def _recent_rows():
+    now = time.time()
+    with _dup_lock:
+        if _dup_cache["rows"] is not None and now - _dup_cache["at"] < DUPLICATE_CACHE_SECONDS:
+            return list(_dup_cache["rows"])
+    rows = load_recent_rows()
+    with _dup_lock:
+        _dup_cache.update(at=now, rows=list(rows))
+    return rows
+
+
+def _remember_row(row):
+    """אחרי כתיבה: מוסיף את השורה ל-cache, כדי ששליחה כפולה מיד אחריה תזוהה."""
+    with _dup_lock:
+        if _dup_cache["rows"] is not None:
+            _dup_cache["rows"].append((row[0], row[header_row().index(ID_COLUMN)]))
+
+
+def find_recent_id(id_value, now=None):
+    """
+    מחזיר את תאריך השליחה האחרונה (YYYY-MM-DD) של אותה ת"ז בחלון DUPLICATE_WINDOW_DAYS,
+    או None. מתבסס רק על השורות שקיימות בגיליון; כשל קריאה לא חוסם שליחה.
+    """
+    now = now or datetime.now(TZ)
+    try:
+        rows = _recent_rows()
+    except SheetsUnavailable as e:
+        _log(f"duplicate check skipped reason=unavailable detail={e}")
+        return None
+    latest = None
+    for ts, value in rows:
+        if value != id_value:
+            continue
+        try:
+            when = datetime.strptime(ts, TIMESTAMP_FORMAT).replace(tzinfo=TZ)
+        except ValueError:
+            continue
+        if now - when <= timedelta(days=DUPLICATE_WINDOW_DAYS) and (latest is None or when > latest):
+            latest = when
+    return latest.strftime("%Y-%m-%d") if latest else None
+
+
 def append_data_row(row):
     global _header_checked
     try:
@@ -428,6 +520,8 @@ def reset_state():
         _hits.clear()
     with _users_lock:
         _users_cache.update(at=0.0, users=None)
+    with _dup_lock:
+        _dup_cache.update(at=0.0, rows=None)
     _spreadsheet, _header_checked = None, False
 
 
@@ -502,6 +596,15 @@ def api_verify():
     return jsonify({"ok": True, "name": name})
 
 
+@shibutz_bp.route("/api/template", methods=["POST"])
+def api_template():
+    """תבנית ההודעה עם נתוני דמה, להעתקה ושליחה למבקשים."""
+    name, error = _authenticate(_client_ip())
+    if error:
+        return error
+    return jsonify({"ok": True, "template": template_text()})
+
+
 @shibutz_bp.route("/api/submit", methods=["POST"])
 def api_submit():
     ip = _client_ip()
@@ -552,11 +655,20 @@ def api_submit():
             return _err(422, "invalid_id", detail=id_problem)
         parsed["errors"].append(CONFIRMED_INVALID_ID_NOTE)
 
+    # כפילות: אותה ת"ז כבר בגיליון בחלון הזמן. רק הערה, לא חוסם (specs/shibutz/08)
+    candidate_id = parsed["values"].get(ID_KEY)
+    if candidate_id:
+        previous = find_recent_id(candidate_id)
+        if previous:
+            parsed["errors"].append(f"{ID_COLUMN}: {DUPLICATE_NOTE}{previous}")
+
+    row = build_row(parsed, name)
     try:
-        append_data_row(build_row(parsed, name))
+        append_data_row(row)
     except SheetsUnavailable as e:
         _log(f"submit failed reason=unavailable detail={e} sender={name}")
         return _err(503, "unavailable")
+    _remember_row(row)
 
     _log(f"submit ok status={'full' if parsed['status'] == STATUS_FULL else 'partial'} sender={name} ip={ip}")
     return jsonify({"ok": True})

@@ -163,14 +163,16 @@
   .composer { padding: 6px; }
   .composer-head {
     display: flex; align-items: center; justify-content: space-between;
+    flex-wrap: wrap; gap: 8px;
     padding: 10px 12px 6px;
   }
-  .composer-head h2 { margin: 0; font-size: 1.05rem; font-weight: 700; }
-  .pill-row { display: flex; gap: 6px; }
+  .composer-head .pill-row { margin-inline-start: auto; }
+  .composer-head h2 { margin: 0; font-size: 1.05rem; font-weight: 700; white-space: nowrap; }
+  .pill-row { display: flex; gap: 5px; }
   .pill {
-    display: inline-flex; align-items: center; gap: 6px;
-    font: inherit; font-size: .85rem; font-weight: 600;
-    padding: 7px 12px; border-radius: 999px; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 4px; white-space: nowrap;
+    font: inherit; font-size: .82rem; font-weight: 600;
+    padding: 7px 9px; border-radius: 999px; cursor: pointer;
     border: 1px solid var(--stroke); background: var(--chip); color: var(--text);
     transition: transform .15s, background .2s;
   }
@@ -351,6 +353,10 @@
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/></svg>
             הדבקה
           </button>
+          <button type="button" class="pill" id="template-btn" title="העתקת תבנית הודעה עם נתוני דמה, לשליחה למבקשים">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></svg>
+            תבנית
+          </button>
           <button type="button" class="pill" id="clear-btn">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
             ניקוי
@@ -506,6 +512,7 @@
         store(KEY_NAME, r.data.name || '');
         msg.hidden = true;
         show('send');
+        onSendScreen();
       } else if (r.status === 401) {
         setMsg(msg, 'err', 'קוד לא תקין');
       } else if (r.status === 429) {
@@ -563,6 +570,81 @@
         textarea.focus();
       });
     });
+  }
+
+  // ── תבנית הודעה עם נתוני דמה (להעתקה ושליחה למבקשים) ──
+  var KEY_TEMPLATE = 'shibutz_template';
+
+  function fetchTemplate(quiet) {
+    var code = load(KEY_CODE);
+    if (!code) return Promise.reject('no_code');
+    // טעינה ברקע: בלי הודעת "השרת מתעורר" על המסך
+    var msgEl = quiet ? document.createElement('div') : $('send-msg');
+    return call('template', code, {}, msgEl).then(function (r) {
+      if (r.status === 200 && r.data.template) {
+        store(KEY_TEMPLATE, r.data.template);
+        return r.data.template;
+      }
+      if (r.status === 401 && !quiet) logout('הגישה בוטלה, פנו למנהל');
+      throw 'failed';
+    });
+  }
+
+  function templateFallback(t) {
+    // אין גישה ללוח: התבנית נכנסת לשדה ומסומנת, להעתקה ידנית
+    textarea.value = t;
+    refresh();
+    textarea.focus();
+    textarea.select();
+    setMsg($('send-msg'), 'info', 'התבנית בשדה ומסומנת: העתיקו אותה ושלחו למבקש');
+  }
+
+  function copyTemplate(t) {
+    idWarn.hidden = true;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(t).then(function () {
+        setMsg($('send-msg'), 'ok', 'התבנית הועתקה, אפשר להדביק בוואטסאפ');
+      }, function () { templateFallback(t); });
+    } else {
+      templateFallback(t);
+    }
+  }
+
+  $('template-btn').addEventListener('click', function () {
+    var cached = load(KEY_TEMPLATE);
+    if (cached) return copyTemplate(cached);   // סינכרוני, בתוך הלחיצה (נדרש באייפון)
+    fetchTemplate().then(copyTemplate).catch(function (e) {
+      if (e !== 'no_code') setMsg($('send-msg'), 'err', typeof e === 'string' && e !== 'failed' ? networkText(e) : 'לא ניתן לטעון את התבנית, נסו שוב');
+    });
+  });
+
+  // ── הודעה ששותפה מוואטסאפ (share_target במניפסט: /shibutz/?text=...) ──
+  var KEY_SHARED = 'shibutz_shared';
+  (function captureShared() {
+    var params = new URLSearchParams(location.search);
+    var shared = params.get('text') || params.get('title');
+    if (params.has('text') || params.has('title')) {
+      history.replaceState(null, '', '/shibutz/');
+    }
+    if (shared && shared.trim()) {
+      try { sessionStorage.setItem(KEY_SHARED, shared.slice(0, 5000)); } catch (e) {}
+    }
+  })();
+
+  function applyShared() {
+    var shared = null;
+    try { shared = sessionStorage.getItem(KEY_SHARED); sessionStorage.removeItem(KEY_SHARED); } catch (e) {}
+    if (!shared) return;
+    textarea.value = shared;
+    idWarn.hidden = true;
+    refresh();
+    setMsg($('send-msg'), 'info', 'ההודעה התקבלה מוואטסאפ. בדקו ולחצו "שליחה"');
+  }
+
+  /** בכל כניסה למסך השליחה: הודעה ששותפה, וטעינה מוקדמת של התבנית */
+  function onSendScreen() {
+    applyShared();
+    if (!load(KEY_TEMPLATE)) fetchTemplate(true).catch(function () {});
   }
 
   $('send-form').addEventListener('submit', function (ev) {
@@ -705,7 +787,15 @@
 
   // ── התחלה ──
   refresh();
-  show(load(KEY_CODE) ? 'send' : 'login');
+  if (load(KEY_CODE)) {
+    show('send');
+    onSendScreen();
+  } else {
+    show('login');
+    var pending = null;
+    try { pending = sessionStorage.getItem(KEY_SHARED); } catch (e) {}
+    if (pending) setMsg($('login-msg'), 'info', 'ההודעה ששיתפתם תחכה בשדה אחרי הכניסה');
+  }
 })();
 </script>
 </body>

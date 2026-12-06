@@ -283,10 +283,13 @@ def client(monkeypatch):
     rows = []
     monkeypatch.setattr(sa, "load_users", lambda: dict(USERS))
     monkeypatch.setattr(sa, "append_data_row", lambda row: rows.append(row))
+    sheet = []  # (timestamp, ת"ז) שכבר "בגיליון"
+    monkeypatch.setattr(sa, "load_recent_rows", lambda: list(sheet))
     app = Flask(__name__)
     app.register_blueprint(sa.shibutz_bp)
     c = app.test_client()
     c.rows = rows
+    c.sheet = sheet
     return c
 
 
@@ -438,3 +441,82 @@ def test_regression_existing_routes():
     assert c.get("/f/test").status_code == 302
     assert c.get("/shibutz/").status_code == 200
     assert c.get("/shibutz").status_code in (301, 308)
+
+
+# ─────────────── תבנית ונתוני דמה ───────────────
+
+def test_template_text_has_all_labels_in_order():
+    lines = sa.template_text().splitlines()
+    assert [l.split(":*")[0].lstrip("*") for l in lines] == [f["label"] for f in sa.FIELDS]
+    assert lines[1] == "*תעודת זהות מלשב:* 000000000"
+
+
+def test_template_endpoint_requires_code(client):
+    assert post(client, "template").status_code == 401
+    r = post(client, "template", "TEST01")
+    assert r.status_code == 200 and r.json["template"] == sa.template_text()
+
+
+def test_unedited_template_is_flagged():
+    r = parse_message(sa.template_text())
+    assert r["status"] == STATUS_PARTIAL
+    assert set(r["invalid"]) == {"candidate_id", "requester_phone"}
+    assert r["values"]["desired_unit"] == "גולני"   # ערך אמיתי אפשרי, לא נחסם
+
+
+def test_dummy_id_triggers_warning(client):
+    text = msg(candidate_id="*תעודת זהות מלשב:* 000000000")
+    r = post(client, "submit", "TEST01", {"message": text})
+    assert r.status_code == 422 and r.json["detail"] == sa.DUMMY_VALUE_PROBLEM
+    assert client.rows == []
+
+
+def test_dummy_phone_is_noted(client):
+    text = msg(requester_phone="*טלפון מבקש(שולח ההודעה):* 050-0000000")
+    assert post(client, "submit", "TEST01", {"message": text}).status_code == 200
+    assert client.rows[0][-1] == "טלפון מבקש: " + sa.DUMMY_VALUE_PROBLEM
+
+
+# ─────────────── כפילויות ת"ז ───────────────
+
+def _days_ago(n):
+    return (sa.datetime.now(sa.TZ) - sa.timedelta(days=n)).strftime(sa.TIMESTAMP_FORMAT)
+
+
+def test_duplicate_within_window_is_noted(client):
+    ts = _days_ago(3)
+    client.sheet.append((ts, VALID_ID))
+    assert post(client, "submit", "TEST01", {"message": msg()}).status_code == 200
+    row = client.rows[0]
+    assert row[2] == STATUS_FULL                      # לא משנה סטטוס
+    assert row[-1] == f'ת"ז מלש"ב: נשלחה כבר ב-{ts[:10]}'
+
+
+def test_duplicate_outside_window_is_ignored(client):
+    client.sheet.append((_days_ago(sa.DUPLICATE_WINDOW_DAYS + 1), VALID_ID))
+    post(client, "submit", "TEST01", {"message": msg()})
+    assert client.rows[0][-1] == ""
+
+
+def test_back_to_back_duplicate_uses_cache(client):
+    post(client, "submit", "TEST01", {"message": msg()})
+    post(client, "submit", "TEST01", {"message": msg()})
+    assert client.rows[0][-1] == ""
+    assert "נשלחה כבר ב-" in client.rows[1][-1]
+
+
+def test_duplicate_check_failure_does_not_block(client, monkeypatch):
+    def boom():
+        raise sa.SheetsUnavailable("read failed")
+    monkeypatch.setattr(sa, "load_recent_rows", boom)
+    assert post(client, "submit", "TEST01", {"message": msg()}).status_code == 200
+    assert client.rows[0][-1] == ""
+
+
+def test_load_recent_rows_reads_two_columns(monkeypatch):
+    class Ws:
+        def batch_get(self, ranges):
+            assert ranges == ["A2:A", "E2:E"]
+            return [[["2026-12-01 10:00:00"], ["2026-12-02 10:00:00"]], [[VALID_ID]]]
+    monkeypatch.setattr(sa, "_tab", lambda *a: Ws())
+    assert sa.load_recent_rows() == [("2026-12-01 10:00:00", VALID_ID), ("2026-12-02 10:00:00", "")]

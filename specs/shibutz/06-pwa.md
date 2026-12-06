@@ -36,6 +36,14 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 ```
 
+### `share_target`: קבלת שיתוף מוואטסאפ
+```json
+"share_target": { "action": "/shibutz/", "method": "GET", "params": { "title": "title", "text": "text" } }
+```
+- אנדרואיד מוסיף את רותמים לרשימת השיתוף, ופותח `/shibutz/?text=<ההודעה>`. הדף מעביר את הטקסט לשדה ומנקה את הכתובת.
+- **רק באפליקציה מותקנת באנדרואיד.** באייפון אין תמיכה.
+- **התקנות קיימות**: הדפדפן מרענן את ה-manifest בעצמו, לפעמים אחרי יום-יומיים. התקנה מחדש מוסיפה את רותמים לרשימת השיתוף מיד.
+
 ## `sw.js`
 - **רישום**: `navigator.serviceWorker.register('/shibutz/sw.js', { scope: '/shibutz/' })`.
 - **גרסה**: קבוע `CACHE = 'shibutz-v1'`. כל שינוי בקבצי האפליקציה מחייב להעלות את הגרסה.

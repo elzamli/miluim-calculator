@@ -1,11 +1,11 @@
 {
   "maxMessageLength": 5000,
   "fields": [
-    { "key": "candidate_name",  "label": "שם המלשב",                "column": "שם המלש\"ב",  "type": "text",       "required": true,  "minLength": 2, "maxLength": 60 },
-    { "key": "candidate_id",    "label": "תעודת זהות מלשב",         "column": "ת\"ז מלש\"ב", "type": "israeli_id", "required": true },
-    { "key": "desired_unit",    "label": "יחידה רצויה",             "column": "יחידה רצויה", "type": "text",       "required": true,  "minLength": 2, "maxLength": 40 },
-    { "key": "requester_name",  "label": "שם מבקש(שולח ההודעה)",    "column": "שם מבקש",     "type": "text",       "required": true,  "minLength": 2, "maxLength": 60 },
-    { "key": "requester_phone", "label": "טלפון מבקש(שולח ההודעה)", "column": "טלפון מבקש",  "type": "il_phone",   "required": true },
-    { "key": "notes",           "label": "הערות",                   "column": "הערות",       "type": "text",       "required": false, "maxLength": 500, "multiline": true }
+    { "key": "candidate_name",  "label": "שם המלשב",                "column": "שם המלש\"ב",  "type": "text",       "required": true,  "minLength": 2, "maxLength": 60, "example": "ישראל ישראלי" },
+    { "key": "candidate_id",    "label": "תעודת זהות מלשב",         "column": "ת\"ז מלש\"ב", "type": "israeli_id", "required": true,                                   "example": "000000000",  "rejectExample": true },
+    { "key": "desired_unit",    "label": "יחידה רצויה",             "column": "יחידה רצויה", "type": "text",       "required": true,  "minLength": 2, "maxLength": 40, "example": "גולני" },
+    { "key": "requester_name",  "label": "שם מבקש(שולח ההודעה)",    "column": "שם מבקש",     "type": "text",       "required": true,  "minLength": 2, "maxLength": 60, "example": "משה כהן" },
+    { "key": "requester_phone", "label": "טלפון מבקש(שולח ההודעה)", "column": "טלפון מבקש",  "type": "il_phone",   "required": true,                                   "example": "0500000000", "rejectExample": true },
+    { "key": "notes",           "label": "הערות",                   "column": "הערות",       "type": "text",       "required": false, "maxLength": 500, "multiline": true, "example": "פרטים נוספים" }
   ]
 }
