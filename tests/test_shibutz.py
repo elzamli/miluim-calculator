@@ -285,16 +285,21 @@ def client(monkeypatch):
     monkeypatch.setattr(sa, "append_data_row", lambda row: rows.append(row))
     sheet = []  # (timestamp, ת"ז) שכבר "בגיליון"
     monkeypatch.setattr(sa, "load_recent_rows", lambda: list(sheet))
+    devices = []  # (שם, מכשיר) שנשלחו ל-track_device
+    monkeypatch.setattr(sa, "track_device", lambda n, d, now=None: devices.append((n, d)))
     app = Flask(__name__)
     app.register_blueprint(sa.shibutz_bp)
     c = app.test_client()
     c.rows = rows
     c.sheet = sheet
+    c.devices = devices
     return c
 
 
-def post(c, path, code=None, body=None, ip="1.1.1.1"):
+def post(c, path, code=None, body=None, ip="1.1.1.1", device=None):
     headers = {"X-Forwarded-For": ip}
+    if device is not None:
+        headers["X-Device-Id"] = device
     if code is not None:
         headers["X-Access-Code"] = code
     # כמו JSON.stringify בדפדפן: UTF-8 גולמי, בלי \\u escapes
@@ -520,3 +525,127 @@ def test_load_recent_rows_reads_two_columns(monkeypatch):
             return [[["2026-12-01 10:00:00"], ["2026-12-02 10:00:00"]], [[VALID_ID]]]
     monkeypatch.setattr(sa, "_tab", lambda *a: Ws())
     assert sa.load_recent_rows() == [("2026-12-01 10:00:00", VALID_ID), ("2026-12-02 10:00:00", "")]
+
+
+# ─────────────── כותרות אבטחה ───────────────
+
+def test_security_headers_on_shibutz_only():
+    import base64
+    import hashlib
+    import re
+    import miluim_calculator as mc
+    c = mc.app.test_client()
+    page = c.get("/shibutz/")
+    csp = page.headers["Content-Security-Policy"]
+    assert "frame-ancestors 'self'" in csp and "object-src 'none'" in csp
+    assert page.headers["X-Content-Type-Options"] == "nosniff"
+    assert page.headers["Referrer-Policy"] == "no-referrer"
+    # ה-hash ב-CSP תואם לסקריפט כפי שהדפדפן מחשב אותו: אחרי נרמול ירידות שורה ל-LF
+    data = page.data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    script = re.search(rb"<script>(.*?)</script>", data, re.S).group(1)
+    expected = "sha256-" + base64.b64encode(hashlib.sha256(script).digest()).decode()
+    assert f"'{expected}'" in csp
+    assert "Content-Security-Policy" in c.post("/shibutz/api/verify").headers
+    assert "Content-Security-Policy" not in c.get("/").headers   # המחשבונים לא מושפעים
+
+
+# ─────────────── ניחוש קודים מכתובות רבות ───────────────
+
+def test_global_bad_code_limit_blocks_only_failing_ips(client, capsys):
+    limit = sa.LIMIT_BAD_CODE_GLOBAL[0]
+    for i in range(limit):
+        assert post(client, "verify", "WRONG", ip=f"10.0.{i // 250}.{i % 250}").status_code == 401
+    # כתובת שכבר טעתה: חסומה, גם עם קוד נכון
+    assert post(client, "verify", "TEST01", ip="10.0.0.0").status_code == 429
+    # כתובת חדשה עם קוד נכון: לא מושפעת
+    assert post(client, "verify", "TEST01", ip="9.9.9.9").status_code == 200
+    # כתובת חדשה עם קוד שגוי: מקבלת ניסיון, ואחריו נחסמת
+    assert post(client, "verify", "WRONG", ip="8.8.8.8").status_code == 401
+    assert post(client, "verify", "WRONG", ip="8.8.8.8").status_code == 429
+    assert capsys.readouterr().out.count("ALERT brute_force_suspected") == 1
+
+
+# ─────────────── מזהה מכשיר ───────────────
+
+DEV_A = "11111111-aaaa-4bbb-8ccc-000000000001"
+DEV_B = "22222222-aaaa-4bbb-8ccc-000000000002"
+
+
+def test_device_header_is_passed(client):
+    post(client, "verify", "TEST01", device=DEV_A)
+    post(client, "submit", "TEST01", {"message": msg()}, device=DEV_A)
+    assert client.devices == [("בודק א", DEV_A), ("בודק א", DEV_A)]
+
+
+class FakeDevicesWs:
+    def __init__(self, rows=None):
+        self.rows = [list(sa.DEVICES_HEADER_ROW)] + (rows or [])
+        self.updates = []
+
+    def get_all_values(self):
+        return [list(r) for r in self.rows]
+
+    def append_row(self, row, **kw):
+        self.rows.append(list(row))
+        return {"updates": {"updatedRange": f"devices!A{len(self.rows)}:E{len(self.rows)}"}}
+
+    def update_cell(self, row, col, value):
+        self.updates.append((row, col, value))
+        self.rows[row - 1][col - 1] = value
+
+
+@pytest.fixture
+def devices_ws(monkeypatch):
+    sa.reset_state()
+    ws = FakeDevicesWs()
+    monkeypatch.setattr(sa, "_devices_ws", lambda: ws)
+    return ws
+
+
+def test_first_device_no_alert(devices_ws):
+    assert sa.track_device("בודק א", DEV_A) is None
+    assert devices_ws.rows[1][:2] == ["בודק א", DEV_A] and devices_ws.rows[1][4] == ""
+
+
+def test_second_device_alerts(devices_ws, capsys):
+    sa.track_device("בודק א", DEV_A)
+    alert = sa.track_device("בודק א", DEV_B)
+    assert alert == "מכשיר נוסף לאותו משתמש (2 מכשירים)"
+    assert devices_ws.rows[2][4] == alert
+    assert "ALERT device_added" in capsys.readouterr().out
+
+
+def test_same_device_no_new_row_and_daily_touch(devices_ws):
+    t0 = sa.datetime(2026, 12, 1, 10, 0, tzinfo=sa.TZ)
+    sa.track_device("בודק א", DEV_A, now=t0)
+    sa.track_device("בודק א", DEV_A, now=t0 + sa.timedelta(hours=2))
+    assert len(devices_ws.rows) == 2 and devices_ws.updates == []
+    sa.track_device("בודק א", DEV_A, now=t0 + sa.timedelta(days=1, hours=1))
+    assert devices_ws.updates == [(2, 4, "2026-12-02 11:00:00")]
+
+
+def test_other_user_same_device_is_separate(devices_ws):
+    sa.track_device("בודק א", DEV_A)
+    assert sa.track_device("בודק ב", DEV_A) is None   # שני משתמשים באותו טלפון: לא התרעה על אף אחד
+
+
+def test_existing_rows_are_loaded(monkeypatch):
+    sa.reset_state()
+    ws = FakeDevicesWs([["בודק א", DEV_A, "2026-12-01 10:00:00", "2026-12-01 10:00:00", ""]])
+    monkeypatch.setattr(sa, "_devices_ws", lambda: ws)
+    assert sa.track_device("בודק א", DEV_B) == "מכשיר נוסף לאותו משתמש (2 מכשירים)"
+
+
+@pytest.mark.parametrize("bad", ["", "short", "x" * 65, "bad id with spaces", "=HYPERLINK(1)"])
+def test_invalid_device_id_ignored(devices_ws, bad):
+    assert sa.track_device("בודק א", bad) is None
+    assert len(devices_ws.rows) == 1
+
+
+def test_device_tracking_failure_never_raises(monkeypatch):
+    sa.reset_state()
+
+    def boom():
+        raise RuntimeError("sheet down")
+    monkeypatch.setattr(sa, "_devices_ws", boom)
+    assert sa.track_device("בודק א", DEV_A) is None

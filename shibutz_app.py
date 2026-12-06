@@ -8,6 +8,8 @@ shibutz_app.py – מסך שיבוץ (PWA) בנתיב /shibutz/
 כך שתקלה בהגדרות Google לא מפילה את המחשבונים.
 """
 
+import base64
+import hashlib
 import hmac
 import json
 import os
@@ -35,6 +37,8 @@ USERS_STALE_MAX_SECONDS = 600
 
 # (מספר, חלון בשניות)
 LIMIT_BAD_CODE_PER_IP = (5, 15 * 60)
+LIMIT_BAD_CODE_GLOBAL = (30, 60 * 60)  # קודים שגויים מכל הכתובות יחד בשעה
+GLOBAL_BAD_KEY = "bad:*"
 LIMIT_SUBMIT_PER_CODE_MIN = (10, 60)
 LIMIT_SUBMIT_PER_CODE_DAY = (300, 24 * 60 * 60)
 LIMIT_SUBMIT_PER_IP_MIN = (20, 60)
@@ -60,6 +64,45 @@ STATIC_WHITELIST = {
     "icon-192.png": ("image/png", _LONG_CACHE),
     "icon-512.png": ("image/png", _LONG_CACHE),
     "icon-maskable-512.png": ("image/png", _LONG_CACHE),
+}
+
+
+def _inline_script_hash():
+    """
+    hash של הסקריפט היחיד בתוך index.html, כדי שמדיניות CSP תתיר רק אותו
+    ותחסום כל סקריפט אחר שיוזרק לדף.
+    """
+    with open(os.path.join(STATIC_DIR, "index.html"), encoding="utf-8", newline="") as f:
+        html = f.read()
+    # הדפדפן מנרמל ירידות שורה (CRLF/CR → LF) לפני חישוב ה-hash, לפי תקן HTML.
+    # לכן מנרמלים גם כאן, וה-hash נכון בין אם הקובץ נשמר ב-CRLF (Windows) או ב-LF (Render).
+    html = html.replace("\r\n", "\n").replace("\r", "\n")
+    scripts = re.findall(r"<script>(.*?)</script>", html, re.S)
+    if len(scripts) != 1:
+        raise RuntimeError("index.html must contain exactly one inline <script>")
+    digest = hashlib.sha256(scripts[0].encode("utf-8")).digest()
+    return "sha256-" + base64.b64encode(digest).decode("ascii")
+
+
+SECURITY_HEADERS = {
+    "Content-Security-Policy": "; ".join([
+        "default-src 'self'",
+        f"script-src 'self' '{_inline_script_hash()}'",
+        "style-src 'self' 'unsafe-inline'",
+        "img-src 'self' data:",
+        "connect-src 'self'",
+        "manifest-src 'self'",
+        "worker-src 'self'",
+        "object-src 'none'",
+        "base-uri 'none'",
+        "form-action 'self'",
+        "frame-ancestors 'self'",
+    ]),
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "SAMEORIGIN",
+    "Referrer-Policy": "no-referrer",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=()",
+    "Strict-Transport-Security": "max-age=31536000",
 }
 
 
@@ -446,6 +489,101 @@ def append_data_row(row):
 
 
 # ─────────────────────────────────────────────
+# מכשירים: מזהה אקראי שהאפליקציה שומרת במכשיר (X-Device-Id).
+# קוד שנכנס ממכשיר נוסף → שורה בלשונית devices עם התרעה. לא חוסם.
+# ─────────────────────────────────────────────
+
+DEVICE_HEADER = "X-Device-Id"
+_DEVICE_RE = re.compile(r"[A-Za-z0-9-]{8,64}")
+DEVICES_HEADER_ROW = ["name", "device", "first_seen", "last_seen", "alert"]
+DEVICE_TOUCH_SECONDS = 24 * 60 * 60     # עדכון last_seen לכל היותר פעם ביום למכשיר
+DEVICES_RELOAD_SECONDS = 10 * 60        # טעינה מחדש של הלשונית (אם המנהל מחק שורות)
+_LAST_DEVICE_COL = DEVICES_HEADER_ROW.index("last_seen") + 1
+
+_devices_lock = threading.Lock()
+_devices = {"at": 0.0, "rows": None, "ws": None}
+
+
+def _devices_ws():
+    """לשונית devices; נוצרת עם כותרות אם אינה קיימת."""
+    sp = _get_spreadsheet()
+    title = os.environ.get("SHIBUTZ_DEVICES_TAB", "devices")
+    try:
+        return sp.worksheet(title)
+    except Exception as e:  # noqa: BLE001
+        if type(e).__name__ != "WorksheetNotFound":
+            raise
+    ws = sp.add_worksheet(title=title, rows=1000, cols=len(DEVICES_HEADER_ROW))
+    ws.append_row(DEVICES_HEADER_ROW, value_input_option="RAW", table_range="A1")
+    _log(f"devices tab created title={title}")
+    return ws
+
+
+def load_devices(ws):
+    """(שם, מכשיר) → {"row": מספר שורה, "last": last_seen}."""
+    out = {}
+    for i, r in enumerate(ws.get_all_values()[1:], start=2):
+        r = list(r) + [""] * len(DEVICES_HEADER_ROW)
+        name, device, last = r[0].strip(), r[1].strip(), r[3].strip()
+        if name and device:
+            out[(name, device)] = {"row": i, "last": last}
+    return out
+
+
+def _row_from_append(resp):
+    m = re.search(r"![A-Z]+(\d+)", ((resp or {}).get("updates") or {}).get("updatedRange", ""))
+    return int(m.group(1)) if m else None
+
+
+def track_device(name, device, now=None):
+    """
+    רושם את המכשיר של המשתמש. מחזיר את טקסט ההתרעה אם זה מכשיר נוסף לאותו משתמש, אחרת None.
+    לעולם לא זורק: כשל נרשם בלוג והבקשה ממשיכה.
+    """
+    if not device or not _DEVICE_RE.fullmatch(device):
+        return None
+    now = now or datetime.now(TZ)
+    stamp = now.strftime(TIMESTAMP_FORMAT)
+    alert = None
+    try:
+        with _devices_lock:
+            if _devices["ws"] is None:
+                _devices["ws"] = _devices_ws()
+            ws = _devices["ws"]
+            if _devices["rows"] is None or time.time() - _devices["at"] > DEVICES_RELOAD_SECONDS:
+                _devices.update(rows=load_devices(ws), at=time.time())
+            rows = _devices["rows"]
+
+            known = rows.get((name, device))
+            if known:
+                try:
+                    last = datetime.strptime(known["last"], TIMESTAMP_FORMAT).replace(tzinfo=TZ)
+                    due = (now - last).total_seconds() >= DEVICE_TOUCH_SECONDS
+                except ValueError:
+                    due = True
+                if due:
+                    ws.update_cell(known["row"], _LAST_DEVICE_COL, stamp)
+                    known["last"] = stamp
+                return None
+
+            count = 1 + sum(1 for (n, _) in rows if n == name)
+            alert = f"מכשיר נוסף לאותו משתמש ({count} מכשירים)" if count > 1 else ""
+            resp = ws.append_row([sheet_safe(v) for v in (name, device, stamp, stamp, alert)],
+                                 value_input_option="RAW", table_range="A1")
+            row = _row_from_append(resp)
+            if row:
+                rows[(name, device)] = {"row": row, "last": stamp}
+            else:
+                _devices["rows"] = None  # לא ידוע מספר השורה: טעינה מחדש בפעם הבאה
+    except Exception as e:  # noqa: BLE001
+        _log(f"device tracking skipped reason={type(e).__name__}")
+        return None
+    if alert:
+        _log(f"ALERT device_added sender={name} devices={count}")
+    return alert or None
+
+
+# ─────────────────────────────────────────────
 # משתמשים (cache) והגבלת קצב – בזיכרון התהליך
 # ─────────────────────────────────────────────
 
@@ -518,6 +656,9 @@ def reset_state():
     global _spreadsheet, _header_checked
     with _rate_lock:
         _hits.clear()
+    _alert_state["brute_force_at"] = 0.0
+    with _devices_lock:
+        _devices.update(at=0.0, rows=None, ws=None)
     with _users_lock:
         _users_cache.update(at=0.0, users=None)
     with _dup_lock:
@@ -549,6 +690,9 @@ def _err(status, error, **extra):
 def _headers(response):
     if request.path.startswith("/shibutz/api/"):
         response.headers["Cache-Control"] = "no-store"
+    # כותרות אבטחה: רק בנתיבי /shibutz/ (ה-Blueprint), המחשבונים לא מושפעים
+    for header, value in SECURITY_HEADERS.items():
+        response.headers.setdefault(header, value)
     return response
 
 
@@ -569,11 +713,20 @@ def static_file(filename):
     return resp
 
 
+_alert_state = {"brute_force_at": 0.0}
+
+
 def _authenticate(ip):
     """מחזיר (name, None) או (None, response)."""
     wait = rate_exceeded(f"bad:{ip}", LIMIT_BAD_CODE_PER_IP)
     if wait:
         return None, _err(429, "too_many_attempts", retry_after=wait)
+    # ניחוש מכתובות רבות: מעל סף כללי של קודים שגויים, כתובת שכבר טעתה בשעה האחרונה
+    # נחסמת לשעה. משתמש עם קוד נכון שלא טעה לא מושפע.
+    if rate_exceeded(GLOBAL_BAD_KEY, LIMIT_BAD_CODE_GLOBAL):
+        wait = rate_exceeded(f"bad1h:{ip}", (1, LIMIT_BAD_CODE_GLOBAL[1]))
+        if wait:
+            return None, _err(429, "too_many_attempts", retry_after=wait)
     try:
         name = lookup_code(request.headers.get("X-Access-Code", ""))
     except SheetsUnavailable as e:
@@ -581,9 +734,24 @@ def _authenticate(ip):
         return None, _err(503, "unavailable")
     if not name:
         record_hit(f"bad:{ip}")
+        record_hit(f"bad1h:{ip}")
+        record_hit(GLOBAL_BAD_KEY)
         _log(f"auth rejected reason=invalid_code ip={ip}")
+        _maybe_alert_brute_force()
         return None, _err(401, "invalid_code")
     return name, None
+
+
+def _maybe_alert_brute_force():
+    """שורת ALERT ביומן של Render, לכל היותר פעם בשעה, כשעוברים את הסף הכללי."""
+    limit, window = LIMIT_BAD_CODE_GLOBAL
+    now = time.time()
+    with _rate_lock:
+        count = len(_prune(GLOBAL_BAD_KEY, window, now))
+        if count < limit or now - _alert_state["brute_force_at"] < window:
+            return
+        _alert_state["brute_force_at"] = now
+    _log(f"ALERT brute_force_suspected bad_codes_last_hour={count}")
 
 
 @shibutz_bp.route("/api/verify", methods=["POST"])
@@ -593,6 +761,7 @@ def api_verify():
     if error:
         return error
     _log(f"verify ok sender={name} ip={ip}")
+    track_device(name, request.headers.get(DEVICE_HEADER, "").strip())
     return jsonify({"ok": True, "name": name})
 
 
@@ -614,6 +783,7 @@ def api_submit():
     name, error = _authenticate(ip)
     if error:
         return error
+    track_device(name, request.headers.get(DEVICE_HEADER, "").strip())
 
     for key, limit in (
         (f"ip:{ip}", LIMIT_SUBMIT_PER_IP_MIN),

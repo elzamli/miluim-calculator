@@ -458,6 +458,23 @@
     setTimeout(function () { s.hidden = true; }, 1600);
   }
 
+  /** מזהה אקראי של המכשיר: נוצר פעם אחת ונשמר באפליקציה (לא נמחק ביציאה מהמשתמש).
+      הדפדפן לא חושף מזהה חומרה, ולכן ניקוי נתוני האפליקציה או דפדפן אחר = מזהה חדש. */
+  var KEY_DEVICE = 'shibutz_device';
+  function deviceId() {
+    var id = load(KEY_DEVICE);
+    if (id) return id;
+    if (window.crypto && crypto.randomUUID) {
+      id = crypto.randomUUID();
+    } else {
+      var b = new Uint8Array(16);
+      (window.crypto || window.msCrypto).getRandomValues(b);
+      id = Array.prototype.map.call(b, function (x) { return ('0' + x.toString(16)).slice(-2); }).join('');
+    }
+    store(KEY_DEVICE, id);
+    return id;
+  }
+
   /** קריאה לשרת עם הודעת "השרת מתעורר" ו-timeout. מחזיר {status, data} או זורק 'offline'/'timeout'. */
   function call(path, code, body, msgEl) {
     var ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
@@ -468,7 +485,7 @@
 
     return fetch(API + path, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Access-Code': code },
+      headers: { 'Content-Type': 'application/json', 'X-Access-Code': code, 'X-Device-Id': deviceId() },
       body: JSON.stringify(body || {}),
       cache: 'no-store',
       signal: ctrl ? ctrl.signal : undefined
